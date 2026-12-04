@@ -5,7 +5,6 @@
  * Copyright (c) Bertrand Lebonnois and contributors.
  */
 
-#include "../include/zxc_stream.h"
 #include "test_common.h"
 
 int test_seekable_table_sizes(void) {
@@ -75,7 +74,7 @@ int test_seekable_roundtrip(void) {
     if (!src) return 0;
     fill_seek_data(src, SRC_SIZE, 42);
 
-    const size_t dst_cap = (size_t)zxc_compress_bound(SRC_SIZE) + 1024;
+    const size_t dst_cap = zxc_compress_bound(SRC_SIZE) + 1024;
     uint8_t* dst = malloc(dst_cap);
     uint8_t* dec = malloc(SRC_SIZE);
     if (!dst || !dec) {
@@ -85,9 +84,8 @@ int test_seekable_roundtrip(void) {
         return 0;
     }
 
-    zxc_compress_opts_t opts = {
-        .level = ZXC_LEVEL_DEFAULT, .block_size = 64 * 1024, .checksum_enabled = 1, .seekable = 1};
-    const int64_t csize = zxc_compress(src, SRC_SIZE, dst, dst_cap, &opts);
+    const int64_t csize =
+        test_compress_cfg(src, SRC_SIZE, dst, dst_cap, ZXC_LEVEL_DEFAULT, 64 * 1024, 1, 1);
     if (csize <= 0) {
         printf("Failed: compress\n");
         free(src);
@@ -99,11 +97,8 @@ int test_seekable_roundtrip(void) {
     {
         const size_t SMALL = 60 * 1024; /* fits in one 64KB block */
         memset(dec, 0, SMALL);
-        zxc_compress_opts_t opts_a = {.level = ZXC_LEVEL_DEFAULT,
-                                      .block_size = 64 * 1024,
-                                      .checksum_enabled = 1,
-                                      .seekable = 0};
-        const int64_t a_csize = zxc_compress(src, SMALL, dst, dst_cap, &opts_a);
+        const int64_t a_csize =
+            test_compress_cfg(src, SMALL, dst, dst_cap, ZXC_LEVEL_DEFAULT, 64 * 1024, 1, 0);
         if (a_csize <= 0) {
             printf("Failed: single-block 64KB compress (%lld)\n", (long long)a_csize);
             free(src);
@@ -111,8 +106,7 @@ int test_seekable_roundtrip(void) {
             free(dec);
             return 0;
         }
-        zxc_decompress_opts_t ad = {.checksum_enabled = 1};
-        const int64_t a_dsize = zxc_decompress(dst, (size_t)a_csize, dec, SMALL, &ad);
+        const int64_t a_dsize = test_decompress_verified(dst, (size_t)a_csize, dec, SMALL);
         if (a_dsize != (int64_t)SMALL || memcmp(src, dec, SMALL) != 0) {
             printf("Failed: single-block 64KB roundtrip (dsize=%lld)\n", (long long)a_dsize);
             if (a_dsize == (int64_t)SMALL) {
@@ -135,11 +129,8 @@ int test_seekable_roundtrip(void) {
     {
         const size_t TWO = 128 * 1024;
         memset(dec, 0, TWO);
-        zxc_compress_opts_t opts_b = {.level = ZXC_LEVEL_DEFAULT,
-                                      .block_size = 64 * 1024,
-                                      .checksum_enabled = 1,
-                                      .seekable = 0};
-        const int64_t b_csize = zxc_compress(src, TWO, dst, dst_cap, &opts_b);
+        const int64_t b_csize =
+            test_compress_cfg(src, TWO, dst, dst_cap, ZXC_LEVEL_DEFAULT, 64 * 1024, 1, 0);
         if (b_csize <= 0) {
             printf("Failed: 2-block 64KB compress (%lld)\n", (long long)b_csize);
             free(src);
@@ -147,8 +138,7 @@ int test_seekable_roundtrip(void) {
             free(dec);
             return 0;
         }
-        zxc_decompress_opts_t bd = {.checksum_enabled = 1};
-        const int64_t b_dsize = zxc_decompress(dst, (size_t)b_csize, dec, TWO, &bd);
+        const int64_t b_dsize = test_decompress_verified(dst, (size_t)b_csize, dec, TWO);
         if (b_dsize != (int64_t)TWO || memcmp(src, dec, TWO) != 0) {
             printf("Failed: 2-block 64KB roundtrip (dsize=%lld)\n", (long long)b_dsize);
             if (b_dsize == (int64_t)TWO) {
@@ -170,11 +160,8 @@ int test_seekable_roundtrip(void) {
     /* Sub-test C: full 256KB (4 blocks x 64KB) */
     {
         memset(dec, 0, SRC_SIZE);
-        zxc_compress_opts_t opts_ns = {.level = ZXC_LEVEL_DEFAULT,
-                                       .block_size = 64 * 1024,
-                                       .checksum_enabled = 1,
-                                       .seekable = 0};
-        const int64_t ns_csize = zxc_compress(src, SRC_SIZE, dst, dst_cap, &opts_ns);
+        const int64_t ns_csize =
+            test_compress_cfg(src, SRC_SIZE, dst, dst_cap, ZXC_LEVEL_DEFAULT, 64 * 1024, 1, 0);
         if (ns_csize <= 0) {
             printf("Failed: non-seekable compress (%lld)\n", (long long)ns_csize);
             free(src);
@@ -182,8 +169,7 @@ int test_seekable_roundtrip(void) {
             free(dec);
             return 0;
         }
-        zxc_decompress_opts_t nd = {.checksum_enabled = 1};
-        const int64_t ns_dsize = zxc_decompress(dst, (size_t)ns_csize, dec, SRC_SIZE, &nd);
+        const int64_t ns_dsize = test_decompress_verified(dst, (size_t)ns_csize, dec, SRC_SIZE);
         if (ns_dsize != (int64_t)SRC_SIZE || memcmp(src, dec, SRC_SIZE) != 0) {
             printf("Failed: non-seekable 64KB block_size roundtrip (dsize=%lld)\n",
                    (long long)ns_dsize);
@@ -206,7 +192,8 @@ int test_seekable_roundtrip(void) {
 
     /* Re-compress with seekable=1 for the actual test */
     memset(dec, 0, SRC_SIZE);
-    const int64_t csize2 = zxc_compress(src, SRC_SIZE, dst, dst_cap, &opts);
+    const int64_t csize2 =
+        test_compress_cfg(src, SRC_SIZE, dst, dst_cap, ZXC_LEVEL_DEFAULT, 64 * 1024, 1, 1);
     if (csize2 <= 0) {
         printf("Failed: seekable re-compress (%lld)\n", (long long)csize2);
         free(src);
@@ -216,8 +203,7 @@ int test_seekable_roundtrip(void) {
     }
 
     /* Full decompression with standard API (backward compatibility) */
-    zxc_decompress_opts_t dopts = {.checksum_enabled = 1};
-    const int64_t dsize = zxc_decompress(dst, (size_t)csize2, dec, SRC_SIZE, &dopts);
+    const int64_t dsize = test_decompress_verified(dst, (size_t)csize2, dec, SRC_SIZE);
     if (dsize != (int64_t)SRC_SIZE || memcmp(src, dec, SRC_SIZE) != 0) {
         printf("Failed: decompress mismatch (csize=%lld dsize=%lld expected=%zu)\n",
                (long long)csize2, (long long)dsize, SRC_SIZE);
@@ -250,15 +236,14 @@ int test_seekable_open_query(void) {
     if (!src) return 0;
     fill_seek_data(src, SRC_SIZE, 99);
 
-    const size_t dst_cap = (size_t)zxc_compress_bound(SRC_SIZE) + 1024;
+    const size_t dst_cap = zxc_compress_bound(SRC_SIZE) + 1024;
     uint8_t* dst = malloc(dst_cap);
     if (!dst) {
         free(src);
         return 0;
     }
 
-    zxc_compress_opts_t opts = {.level = 2, .block_size = 64 * 1024, .seekable = 1};
-    const int64_t csize = zxc_compress(src, SRC_SIZE, dst, dst_cap, &opts);
+    const int64_t csize = test_compress_cfg(src, SRC_SIZE, dst, dst_cap, 2, 64 * 1024, 0, 1);
     if (csize <= 0) {
         printf("Failed: compress\n");
         free(src);
@@ -326,15 +311,14 @@ int test_seekable_random_access(void) {
     if (!src) return 0;
     fill_seek_data(src, SRC_SIZE, 77);
 
-    const size_t dst_cap = (size_t)zxc_compress_bound(SRC_SIZE) + 1024;
+    const size_t dst_cap = zxc_compress_bound(SRC_SIZE) + 1024;
     uint8_t* dst = malloc(dst_cap);
     if (!dst) {
         free(src);
         return 0;
     }
 
-    zxc_compress_opts_t opts = {.level = 3, .block_size = 64 * 1024, .seekable = 1};
-    const int64_t csize = zxc_compress(src, SRC_SIZE, dst, dst_cap, &opts);
+    const int64_t csize = test_compress_cfg(src, SRC_SIZE, dst, dst_cap, 3, 64 * 1024, 0, 1);
     if (csize <= 0) {
         printf("Failed: compress\n");
         free(src);
@@ -446,15 +430,14 @@ int test_seekable_non_seekable_reject(void) {
     if (!src) return 0;
     fill_seek_data(src, SRC_SIZE, 11);
 
-    const size_t dst_cap = (size_t)zxc_compress_bound(SRC_SIZE);
+    const size_t dst_cap = zxc_compress_bound(SRC_SIZE);
     uint8_t* dst = malloc(dst_cap);
     if (!dst) {
         free(src);
         return 0;
     }
 
-    zxc_compress_opts_t opts = {.level = 1, .seekable = 0};
-    const int64_t csize = zxc_compress(src, SRC_SIZE, dst, dst_cap, &opts);
+    const int64_t csize = test_compress_cfg(src, SRC_SIZE, dst, dst_cap, 1, 0, 0, 0);
     if (csize <= 0) {
         printf("Failed: compress\n");
         free(src);
@@ -485,15 +468,14 @@ int test_seekable_single_block(void) {
     if (!src) return 0;
     fill_seek_data(src, SRC_SIZE, 55);
 
-    const size_t dst_cap = (size_t)zxc_compress_bound(SRC_SIZE) + 256;
+    const size_t dst_cap = zxc_compress_bound(SRC_SIZE) + 256;
     uint8_t* dst = malloc(dst_cap);
     if (!dst) {
         free(src);
         return 0;
     }
 
-    zxc_compress_opts_t opts = {.level = 1, .seekable = 1};
-    const int64_t csize = zxc_compress(src, SRC_SIZE, dst, dst_cap, &opts);
+    const int64_t csize = test_compress_cfg(src, SRC_SIZE, dst, dst_cap, 1, 0, 0, 1);
     if (csize <= 0) {
         printf("Failed: compress\n");
         free(src);
@@ -541,7 +523,7 @@ int test_seekable_all_levels(void) {
     if (!src) return 0;
     fill_seek_data(src, SRC_SIZE, 33);
 
-    const size_t dst_cap = (size_t)zxc_compress_bound(SRC_SIZE) + 1024;
+    const size_t dst_cap = zxc_compress_bound(SRC_SIZE) + 1024;
     uint8_t* dst = malloc(dst_cap);
     uint8_t* dec = malloc(SRC_SIZE);
     if (!dst || !dec) {
@@ -552,8 +534,7 @@ int test_seekable_all_levels(void) {
     }
 
     for (int lvl = 1; lvl <= 5; lvl++) {
-        zxc_compress_opts_t opts = {.level = lvl, .block_size = 32 * 1024, .seekable = 1};
-        const int64_t csize = zxc_compress(src, SRC_SIZE, dst, dst_cap, &opts);
+        const int64_t csize = test_compress_cfg(src, SRC_SIZE, dst, dst_cap, lvl, 32 * 1024, 0, 1);
         if (csize <= 0) {
             printf("Failed: compress level %d\n", lvl);
             free(src);
@@ -611,7 +592,7 @@ int test_seekable_many_blocks(void) {
     if (!src) return 0;
     fill_seek_data(src, SRC_SIZE, 77);
 
-    const size_t dst_cap = (size_t)zxc_compress_bound(SRC_SIZE) + 4096;
+    const size_t dst_cap = zxc_compress_bound(SRC_SIZE) + 4096;
     uint8_t* dst = malloc(dst_cap);
     uint8_t* dec = malloc(SRC_SIZE);
     if (!dst || !dec) {
@@ -622,9 +603,8 @@ int test_seekable_many_blocks(void) {
     }
 
     /* Compress with minimum block_size = 4096 */
-    zxc_compress_opts_t opts = {
-        .level = ZXC_LEVEL_DEFAULT, .block_size = 4096, .checksum_enabled = 1, .seekable = 1};
-    const int64_t csize = zxc_compress(src, SRC_SIZE, dst, dst_cap, &opts);
+    const int64_t csize =
+        test_compress_cfg(src, SRC_SIZE, dst, dst_cap, ZXC_LEVEL_DEFAULT, 4096, 1, 1);
     if (csize <= 0) {
         printf("Failed: compress (%lld)\n", (long long)csize);
         free(src);
@@ -707,7 +687,7 @@ int test_seekable_open_file(void) {
     if (!src) return 0;
     fill_seek_data(src, SRC_SIZE, 99);
 
-    const size_t dst_cap = (size_t)zxc_compress_bound(SRC_SIZE) + 1024;
+    const size_t dst_cap = zxc_compress_bound(SRC_SIZE) + 1024;
     uint8_t* dst = malloc(dst_cap);
     uint8_t* dec = malloc(SRC_SIZE);
     if (!dst || !dec) {
@@ -717,9 +697,8 @@ int test_seekable_open_file(void) {
         return 0;
     }
 
-    zxc_compress_opts_t opts = {
-        .level = ZXC_LEVEL_DEFAULT, .block_size = 32 * 1024, .checksum_enabled = 1, .seekable = 1};
-    const int64_t csize = zxc_compress(src, SRC_SIZE, dst, dst_cap, &opts);
+    const int64_t csize =
+        test_compress_cfg(src, SRC_SIZE, dst, dst_cap, ZXC_LEVEL_DEFAULT, 32 * 1024, 1, 1);
     if (csize <= 0) {
         printf("Failed: compress (%lld)\n", (long long)csize);
         free(src);
@@ -825,15 +804,14 @@ int test_seekable_cross_boundary(void) {
     if (!src) return 0;
     fill_seek_data(src, SRC_SIZE, 123);
 
-    const size_t dst_cap = (size_t)zxc_compress_bound(SRC_SIZE) + 1024;
+    const size_t dst_cap = zxc_compress_bound(SRC_SIZE) + 1024;
     uint8_t* dst = malloc(dst_cap);
     if (!dst) {
         free(src);
         return 0;
     }
 
-    zxc_compress_opts_t opts = {.level = 3, .block_size = BLK, .seekable = 1};
-    const int64_t csize = zxc_compress(src, SRC_SIZE, dst, dst_cap, &opts);
+    const int64_t csize = test_compress_cfg(src, SRC_SIZE, dst, dst_cap, 3, BLK, 0, 1);
     if (csize <= 0) {
         printf("Failed: compress\n");
         free(src);
@@ -909,15 +887,14 @@ int test_seekable_truncated_input(void) {
     if (!src) return 0;
     fill_seek_data(src, SRC_SIZE, 44);
 
-    const size_t dst_cap = (size_t)zxc_compress_bound(SRC_SIZE) + 256;
+    const size_t dst_cap = zxc_compress_bound(SRC_SIZE) + 256;
     uint8_t* dst = malloc(dst_cap);
     if (!dst) {
         free(src);
         return 0;
     }
 
-    zxc_compress_opts_t opts = {.level = 1, .seekable = 1};
-    const int64_t csize = zxc_compress(src, SRC_SIZE, dst, dst_cap, &opts);
+    const int64_t csize = test_compress_cfg(src, SRC_SIZE, dst, dst_cap, 1, 0, 0, 1);
     if (csize <= 0) {
         printf("Failed: compress\n");
         free(src);
@@ -957,8 +934,7 @@ int test_seekable_truncated_input(void) {
 
     /* A checksummed archive carries an 8-byte digest on top of its sizes: cut
      * below that floor it is short of its own footer. */
-    zxc_compress_opts_t chk = {.level = 1, .seekable = 1, .checksum_enabled = 1};
-    const int64_t csize_chk = zxc_compress(src, SRC_SIZE, dst, dst_cap, &chk);
+    const int64_t csize_chk = test_compress_cfg(src, SRC_SIZE, dst, dst_cap, 1, 0, 1, 1);
     if (csize_chk <= 0) {
         printf("Failed: compress with checksums\n");
         free(src);
@@ -990,15 +966,14 @@ int test_seekable_corrupted_sek(void) {
     if (!src) return 0;
     fill_seek_data(src, SRC_SIZE, 66);
 
-    const size_t dst_cap = (size_t)zxc_compress_bound(SRC_SIZE) + 256;
+    const size_t dst_cap = zxc_compress_bound(SRC_SIZE) + 256;
     uint8_t* dst = malloc(dst_cap);
     if (!dst) {
         free(src);
         return 0;
     }
 
-    zxc_compress_opts_t opts = {.level = 1, .seekable = 1};
-    const int64_t csize = zxc_compress(src, SRC_SIZE, dst, dst_cap, &opts);
+    const int64_t csize = test_compress_cfg(src, SRC_SIZE, dst, dst_cap, 1, 0, 0, 1);
     if (csize <= 0) {
         printf("Failed: compress\n");
         free(src);
@@ -1040,15 +1015,14 @@ int test_seekable_range_out_of_bounds(void) {
     if (!src) return 0;
     fill_seek_data(src, SRC_SIZE, 22);
 
-    const size_t dst_cap = (size_t)zxc_compress_bound(SRC_SIZE) + 256;
+    const size_t dst_cap = zxc_compress_bound(SRC_SIZE) + 256;
     uint8_t* dst = malloc(dst_cap);
     if (!dst) {
         free(src);
         return 0;
     }
 
-    zxc_compress_opts_t opts = {.level = 1, .seekable = 1};
-    const int64_t csize = zxc_compress(src, SRC_SIZE, dst, dst_cap, &opts);
+    const int64_t csize = test_compress_cfg(src, SRC_SIZE, dst, dst_cap, 1, 0, 0, 1);
     if (csize <= 0) {
         printf("Failed: compress\n");
         free(src);
@@ -1101,15 +1075,14 @@ int test_seekable_dst_too_small(void) {
     if (!src) return 0;
     fill_seek_data(src, SRC_SIZE, 91);
 
-    const size_t dst_cap = (size_t)zxc_compress_bound(SRC_SIZE) + 256;
+    const size_t dst_cap = zxc_compress_bound(SRC_SIZE) + 256;
     uint8_t* dst = malloc(dst_cap);
     if (!dst) {
         free(src);
         return 0;
     }
 
-    zxc_compress_opts_t opts = {.level = 1, .seekable = 1};
-    const int64_t csize = zxc_compress(src, SRC_SIZE, dst, dst_cap, &opts);
+    const int64_t csize = test_compress_cfg(src, SRC_SIZE, dst, dst_cap, 1, 0, 0, 1);
     if (csize <= 0) {
         printf("Failed: compress\n");
         free(src);
@@ -1148,13 +1121,12 @@ int test_seekable_dst_too_small(void) {
 int test_seekable_empty_file(void) {
     printf("=== TEST: Seekable - Empty File ===\n");
 
-    const size_t dst_cap = (size_t)zxc_compress_bound(0) + 256;
+    const size_t dst_cap = zxc_compress_bound(0) + 256;
     uint8_t* dst = malloc(dst_cap);
     if (!dst) return 0;
 
     /* Buffer API: NULL src with size 0 produces a valid empty frame */
-    zxc_compress_opts_t opts = {.level = 3, .seekable = 1};
-    const int64_t csize = zxc_compress(NULL, 0, dst, dst_cap, &opts);
+    const int64_t csize = test_compress_cfg(NULL, 0, dst, dst_cap, 3, 0, 0, 1);
     if (csize <= 0) {
         printf("Failed: expected valid empty frame (got %lld)\n", (long long)csize);
         free(dst);
@@ -1168,36 +1140,31 @@ int test_seekable_empty_file(void) {
     }
 
     /* Streaming API: empty file via tmpfile() should work */
-    FILE* fin = tmpfile();
-    FILE* fout = tmpfile();
-    if (fin && fout) {
-        int64_t stream_sz = zxc_stream_compress(fin, fout, &opts);
-        if (stream_sz < 0) {
-            printf("Failed: stream compress empty (got %lld)\n", (long long)stream_sz);
-            fclose(fin);
-            fclose(fout);
-            free(dst);
-            return 0;
-        }
+    FILE* const fin = test_tmpfile();
+    FILE* const fout = test_tmpfile();
+    FILE* const fdec = test_tmpfile();
+    zxc_cctx* const cfg = zxc_create_cctx();
+    int64_t stream_sz = ZXC_ERROR_MEMORY;
+    if (cfg && zxc_cctx_set_param(cfg, ZXC_C_LEVEL, 3) == ZXC_OK &&
+        zxc_cctx_set_param(cfg, ZXC_C_SEEKABLE, 1) == ZXC_OK)
+        stream_sz = zxc_stream_compress(fin, fout, cfg);
+    zxc_free_cctx(cfg);
+    int64_t dsz = -1;
+    if (stream_sz < 0) {
+        printf("Failed: stream compress empty (got %lld)\n", (long long)stream_sz);
+    } else {
         /* Decompress the stream output */
-        rewind(fout);
-        FILE* fdec = tmpfile();
-        if (fdec) {
-            zxc_decompress_opts_t dopts = {.checksum_enabled = 0};
-            int64_t dsz = zxc_stream_decompress(fout, fdec, &dopts);
-            if (dsz != 0) {
-                printf("Failed: stream decompress empty should return 0 (got %lld)\n",
-                       (long long)dsz);
-                fclose(fin);
-                fclose(fout);
-                fclose(fdec);
-                free(dst);
-                return 0;
-            }
-            fclose(fdec);
-        }
-        fclose(fin);
-        fclose(fout);
+        fseek(fout, 0, SEEK_SET);
+        dsz = zxc_stream_decompress(fout, fdec, NULL);
+        if (dsz != 0)
+            printf("Failed: stream decompress empty should return 0 (got %lld)\n", (long long)dsz);
+    }
+    fclose(fin);
+    fclose(fout);
+    fclose(fdec);
+    if (dsz != 0) {
+        free(dst);
+        return 0;
     }
 
     free(dst);
@@ -1214,16 +1181,14 @@ int test_seekable_no_checksum(void) {
     if (!src) return 0;
     fill_seek_data(src, SRC_SIZE, 31);
 
-    const size_t dst_cap = (size_t)zxc_compress_bound(SRC_SIZE) + 1024;
+    const size_t dst_cap = zxc_compress_bound(SRC_SIZE) + 1024;
     uint8_t* dst = malloc(dst_cap);
     if (!dst) {
         free(src);
         return 0;
     }
 
-    zxc_compress_opts_t opts = {
-        .level = 3, .block_size = 64 * 1024, .seekable = 1, .checksum_enabled = 0};
-    const int64_t csize = zxc_compress(src, SRC_SIZE, dst, dst_cap, &opts);
+    const int64_t csize = test_compress_cfg(src, SRC_SIZE, dst, dst_cap, 3, 64 * 1024, 0, 1);
     if (csize <= 0) {
         printf("Failed: compress\n");
         free(src);
@@ -1272,8 +1237,7 @@ int test_seekable_no_checksum(void) {
         free(dst);
         return 0;
     }
-    zxc_decompress_opts_t dopts = {.checksum_enabled = 0};
-    int64_t dsize = zxc_decompress(dst, (size_t)csize, full, SRC_SIZE, &dopts);
+    int64_t dsize = zxc_decompress(dst, (size_t)csize, full, SRC_SIZE);
     if (dsize != (int64_t)SRC_SIZE || memcmp(src, full, SRC_SIZE) != 0) {
         printf("Failed: full decompress mismatch\n");
         free(full);
@@ -1359,7 +1323,7 @@ int test_seekable_open_reader(void) {
     if (!src) return 0;
     fill_seek_data(src, SRC_SIZE, 211);
 
-    const size_t dst_cap = (size_t)zxc_compress_bound(SRC_SIZE) + 1024;
+    const size_t dst_cap = zxc_compress_bound(SRC_SIZE) + 1024;
     uint8_t* dst = malloc(dst_cap);
     uint8_t* dec = malloc(SRC_SIZE);
     if (!dst || !dec) {
@@ -1369,9 +1333,7 @@ int test_seekable_open_reader(void) {
         return 0;
     }
 
-    zxc_compress_opts_t opts = {
-        .level = 3, .block_size = 64 * 1024, .checksum_enabled = 1, .seekable = 1};
-    const int64_t csize = zxc_compress(src, SRC_SIZE, dst, dst_cap, &opts);
+    const int64_t csize = test_compress_cfg(src, SRC_SIZE, dst, dst_cap, 3, 64 * 1024, 1, 1);
     if (csize <= 0) {
         printf("Failed: compress (%lld)\n", (long long)csize);
         free(src);
@@ -1547,7 +1509,7 @@ int test_seekable_open_reader_mt(void) {
     if (!src) return 0;
     fill_seek_data(src, SRC_SIZE, 137);
 
-    const size_t dst_cap = (size_t)zxc_compress_bound(SRC_SIZE) + 1024;
+    const size_t dst_cap = zxc_compress_bound(SRC_SIZE) + 1024;
     uint8_t* dst = malloc(dst_cap);
     uint8_t* dec = malloc(SRC_SIZE);
     if (!dst || !dec) {
@@ -1557,9 +1519,7 @@ int test_seekable_open_reader_mt(void) {
         return 0;
     }
 
-    zxc_compress_opts_t opts = {
-        .level = 3, .block_size = 64 * 1024, .checksum_enabled = 1, .seekable = 1};
-    const int64_t csize = zxc_compress(src, SRC_SIZE, dst, dst_cap, &opts);
+    const int64_t csize = test_compress_cfg(src, SRC_SIZE, dst, dst_cap, 3, 64 * 1024, 1, 1);
     if (csize <= 0) {
         printf("Failed: compress (%lld)\n", (long long)csize);
         free(src);
@@ -1613,14 +1573,13 @@ int test_seekable_range_reports_short_reads(void) {
         rng = rng * 1103515245U + 12345U;
         src[i] = (uint8_t)(rng >> 16);
     }
-    const size_t dst_cap = (size_t)zxc_compress_bound(SRC_SIZE) + 1024;
+    const size_t dst_cap = zxc_compress_bound(SRC_SIZE) + 1024;
     uint8_t* dst = malloc(dst_cap);
     uint8_t out[2048];
     int ok = 0;
     do {
         if (!dst) break;
-        zxc_compress_opts_t opts = {.level = 3, .block_size = BLK, .seekable = 1};
-        const int64_t csize = zxc_compress(src, SRC_SIZE, dst, dst_cap, &opts);
+        const int64_t csize = test_compress_cfg(src, SRC_SIZE, dst, dst_cap, 3, BLK, 0, 1);
         if (csize <= 0) {
             printf("  [FAIL] compress -> %lld\n", (long long)csize);
             break;
@@ -1683,6 +1642,80 @@ int test_seekable_range_reports_short_reads(void) {
     return ok;
 }
 
+/* A block that asks for more than its own size is corrupt on every path: in
+ * place, aside, and through the workers. */
+int test_seekable_invalid_varint_code(void) {
+    printf("=== TEST: Seekable - an invalid varint is CORRUPT_DATA on every path ===\n");
+
+    const size_t BLK = 4096;
+    const size_t SRC_SIZE = 4 * BLK;
+    uint8_t src[4 * 4096];
+    uint32_t rng = 0x51C0FFEEU;
+    for (size_t i = 0; i < 256; i++) {
+        rng = rng * 1103515245U + 12345U;
+        src[i] = (uint8_t)(rng >> 16);
+    }
+    for (size_t i = 256; i < SRC_SIZE; i++) src[i] = src[i - 256]; /* long matches */
+
+    const size_t dst_cap = zxc_compress_bound(SRC_SIZE) + 1024;
+    uint8_t* dst = malloc(dst_cap);
+    uint8_t* out = malloc(SRC_SIZE);
+    int ok = 0;
+    do {
+        if (!dst || !out) break;
+        const int64_t csize = test_compress_cfg(src, SRC_SIZE, dst, dst_cap, 3, BLK, 0, 1);
+        if (csize <= 0) {
+            printf("  [FAIL] compress -> %lld\n", (long long)csize);
+            break;
+        }
+
+        /* Block 0: SPL with RAW sections, so the extras sit at a known offset. */
+        uint8_t* const pay = dst + ZXC_FILE_HEADER_SIZE + ZXC_BLOCK_HEADER_SIZE;
+        const uint32_t comp = zxc_le32(dst + ZXC_FILE_HEADER_SIZE + 3);
+        const uint32_t n_seq = zxc_le32(pay);
+        const uint32_t n_lit = zxc_le32(pay + 4);
+        const size_t tok = ZXC_SPL_HEADER_BINARY_SIZE + (size_t)n_lit;
+        const size_t extras = tok + n_seq + (size_t)n_seq * (pay[11] ? 1U : 2U);
+        int escaped = 0;
+        if (dst[ZXC_FILE_HEADER_SIZE] == ZXC_BLOCK_SPL && pay[8] == 0 && pay[9] == 0 &&
+            extras < comp) {
+            for (uint32_t i = 0; i < n_seq; i++)
+                escaped |= (pay[tok + i] >> 4) == 15U || (pay[tok + i] & 15U) == 15U;
+        }
+        if (!escaped) {
+            printf("  [FAIL] block 0 has no escaped length to forge\n");
+            break;
+        }
+        pay[extras] = 0xE0; /* out of spec */
+
+        zxc_seekable* s = zxc_seekable_open(dst, (size_t)csize);
+        if (!s) {
+            printf("  [FAIL] open\n");
+            break;
+        }
+        const int64_t got[] = {
+            zxc_seekable_decompress_range(s, out, SRC_SIZE, 0, SRC_SIZE), /* in place */
+            zxc_seekable_decompress_range(s, out, BLK, 0, BLK),           /* aside */
+            zxc_seekable_decompress_range(s, out, 100, 1, 100),           /* aside, skip */
+            zxc_seekable_decompress_range_mt(s, out, SRC_SIZE, 0, SRC_SIZE, 4),
+            zxc_seekable_decompress_range_mt(s, out, 100, 1, 100, 4),
+        };
+        zxc_seekable_free(s);
+        ok = 1;
+        for (size_t i = 0; i < sizeof got / sizeof got[0]; i++) {
+            if (got[i] != ZXC_ERROR_CORRUPT_DATA) {
+                printf("  [FAIL] read %zu -> %lld, want CORRUPT_DATA\n", i, (long long)got[i]);
+                ok = 0;
+            }
+        }
+    } while (0);
+
+    free(dst);
+    free(out);
+    if (ok) printf("PASS\n\n");
+    return ok;
+}
+
 /* A range read sees only its blocks: the position-seeded checksum must refuse a moved one. */
 int test_seekable_swapped_blocks_caught(void) {
     printf("=== TEST: Seekable - a swapped block fails its checksum ===\n");
@@ -1693,9 +1726,7 @@ int test_seekable_swapped_blocks_caught(void) {
         rng = rng * 1103515245U + 12345U;
         src[i] = (uint8_t)(rng >> 16);
     }
-    const zxc_compress_opts_t co = {
-        .level = 3, .block_size = BLK, .seekable = 1, .checksum_enabled = 1};
-    const int64_t n = zxc_compress(src, sizeof(src), arc, sizeof(arc), &co);
+    const int64_t n = test_compress_cfg(src, sizeof(src), arc, sizeof(arc), 3, BLK, 1, 1);
     const size_t b0 = ZXC_FILE_HEADER_SIZE, b1 = b0 + SPAN;
     uint8_t out[64];
     int ok = 0;
@@ -1721,8 +1752,7 @@ int test_seekable_swapped_blocks_caught(void) {
         const int64_t st = zxc_seekable_decompress_range(s, out, sizeof(out), 0, sizeof(out));
         const int64_t mt = zxc_seekable_decompress_range_mt(s, out, sizeof(out), BLK - 32, 64, 2);
         zxc_seekable_free(s);
-        const zxc_decompress_opts_t verify = {.checksum_enabled = 1};
-        const int64_t frame = zxc_decompress(arc, (size_t)n, dec, sizeof(dec), &verify);
+        const int64_t frame = test_decompress_verified(arc, (size_t)n, dec, sizeof(dec));
 
         if (!moved || st != ZXC_ERROR_BAD_CHECKSUM || mt != ZXC_ERROR_BAD_CHECKSUM ||
             frame != ZXC_ERROR_BAD_CHECKSUM) {
@@ -1751,15 +1781,13 @@ int test_seekable_corrupted_block_checksum(void) {
         src[i] = (uint8_t)(rng >> 16);
     }
 
-    const size_t dst_cap = (size_t)zxc_compress_bound(SRC_SIZE) + 1024;
+    const size_t dst_cap = zxc_compress_bound(SRC_SIZE) + 1024;
     uint8_t* dst = malloc(dst_cap);
     if (!dst) {
         free(src);
         return 0;
     }
-    zxc_compress_opts_t opts = {
-        .level = 3, .block_size = BLK, .seekable = 1, .checksum_enabled = 1};
-    const int64_t csize = zxc_compress(src, SRC_SIZE, dst, dst_cap, &opts);
+    const int64_t csize = test_compress_cfg(src, SRC_SIZE, dst, dst_cap, 3, BLK, 1, 1);
     int ok = 0;
     uint8_t out[512], out_bad[512];
     do {
@@ -1888,16 +1916,14 @@ int test_seekable_with_checksum(void) {
     if (!src) return 0;
     fill_seek_data(src, SRC_SIZE, 47);
 
-    const size_t dst_cap = (size_t)zxc_compress_bound(SRC_SIZE) + 1024;
+    const size_t dst_cap = zxc_compress_bound(SRC_SIZE) + 1024;
     uint8_t* dst = malloc(dst_cap);
     if (!dst) {
         free(src);
         return 0;
     }
 
-    zxc_compress_opts_t opts = {
-        .level = 3, .block_size = 64 * 1024, .seekable = 1, .checksum_enabled = 1};
-    const int64_t csize = zxc_compress(src, SRC_SIZE, dst, dst_cap, &opts);
+    const int64_t csize = test_compress_cfg(src, SRC_SIZE, dst, dst_cap, 3, 64 * 1024, 1, 1);
     if (csize <= 0) {
         printf("Failed: compress\n");
         free(src);
@@ -1944,8 +1970,7 @@ int test_seekable_with_checksum(void) {
         free(dst);
         return 0;
     }
-    zxc_decompress_opts_t dopts = {.checksum_enabled = 1};
-    int64_t dsize = zxc_decompress(dst, (size_t)csize, full, SRC_SIZE, &dopts);
+    int64_t dsize = test_decompress_verified(dst, (size_t)csize, full, SRC_SIZE);
     if (dsize != (int64_t)SRC_SIZE || memcmp(src, full, SRC_SIZE) != 0) {
         printf("Failed: full decompress with checksum mismatch\n");
         free(full);
@@ -1976,7 +2001,7 @@ int test_seekable_work_buf_tail_pad(void) {
     }
     gen_lz_data(src, SRC_SIZE);
 
-    const size_t dst_cap = (size_t)zxc_compress_bound(SRC_SIZE) + 4096;
+    const size_t dst_cap = zxc_compress_bound(SRC_SIZE) + 4096;
     uint8_t* const dst = (uint8_t*)malloc(dst_cap);
     uint8_t* const dec = (uint8_t*)malloc(SRC_SIZE);
     if (!dst || !dec) {
@@ -1987,9 +2012,8 @@ int test_seekable_work_buf_tail_pad(void) {
         return 0;
     }
 
-    zxc_compress_opts_t opts = {
-        .level = ZXC_LEVEL_DEFAULT, .block_size = BLK, .checksum_enabled = 1, .seekable = 1};
-    const int64_t csize = zxc_compress(src, SRC_SIZE, dst, dst_cap, &opts);
+    const int64_t csize =
+        test_compress_cfg(src, SRC_SIZE, dst, dst_cap, ZXC_LEVEL_DEFAULT, BLK, 1, 1);
     if (csize <= 0) {
         printf("Failed: compress returned %lld\n", (long long)csize);
         free(src);
@@ -2072,7 +2096,7 @@ int test_seekable_forged_total_size(void) {
     for (size_t k = 0; k < sizeof(totals) / sizeof(totals[0]); k++) {
         uint8_t* const eof_at = arc + ZXC_FILE_HEADER_SIZE;
         int fw = -1;
-        if (zxc_write_file_header(arc, ZXC_FILE_HEADER_SIZE, BS, 0, 0, 1) < 0 ||
+        if (zxc_write_file_header(arc, ZXC_FILE_HEADER_SIZE, BS, 0, 0, 0, 1) < 0 ||
             zxc_write_block_header(eof_at, ZXC_BLOCK_HEADER_SIZE, &eof) < 0 ||
             zxc_seek_table_header(eof_at + ZXC_BLOCK_HEADER_SIZE, ZXC_BLOCK_HEADER_SIZE, 0) < 0 ||
             (fw = zxc_write_file_footer(arc + BODY, ZXC_FILE_FOOTER_MAX_SIZE, BODY, totals[k], 0,
@@ -2098,13 +2122,12 @@ int test_seekable_eof_with_payload(void) {
     printf("=== TEST: Seekable - EOF Header With Non-Zero comp_size ===\n");
     enum { SRC_SIZE = 64 * 1024 };
     uint8_t* const src = malloc(SRC_SIZE);
-    const size_t cap = (size_t)zxc_compress_bound(SRC_SIZE);
+    const size_t cap = zxc_compress_bound(SRC_SIZE);
     uint8_t* const arc = malloc(cap);
     int ok = 0;
     if (!src || !arc) goto done;
     fill_seek_data(src, SRC_SIZE, 7);
-    const zxc_compress_opts_t opts = {.level = 1, .seekable = 1, .block_size = 4096};
-    const int64_t csize = zxc_compress(src, SRC_SIZE, arc, cap, &opts);
+    const int64_t csize = test_compress_cfg(src, SRC_SIZE, arc, cap, 1, 4096, 0, 1);
     zxc_seekable* s = csize > 0 ? zxc_seekable_open(arc, (size_t)csize) : NULL;
     if (!s) {
         printf("Failed: intact archive does not open\n");
@@ -2219,7 +2242,7 @@ int test_seekable_beyond_old_cap(void) {
         .block_type = ZXC_BLOCK_RAW, .block_flags = 0, .reserved = 0, .comp_size = SYNTH_BS};
     const zxc_block_header_t eof = {
         .block_type = ZXC_BLOCK_EOF, .block_flags = 0, .reserved = 0, .comp_size = 0};
-    if (zxc_write_file_header(c.file_hdr, sizeof(c.file_hdr), SYNTH_BS, 0, 0, 1) < 0 ||
+    if (zxc_write_file_header(c.file_hdr, sizeof(c.file_hdr), SYNTH_BS, 0, 0, 0, 1) < 0 ||
         zxc_write_block_header(c.blk_hdr, sizeof(c.blk_hdr), &raw) < 0 ||
         zxc_write_block_header(c.eof_hdr, sizeof(c.eof_hdr), &eof) < 0 ||
         zxc_seek_table_header(c.sek_hdr, sizeof(c.sek_hdr), c.n) < 0 || fw < 0) {
@@ -2283,7 +2306,7 @@ int test_seekable_mt_group_boundary(void) {
     enum { BS = 4096, NB = 3 * ZXC_SEEK_GROUP };
     const size_t SRC_SIZE = (size_t)BS * NB;
     uint8_t* const src = malloc(SRC_SIZE);
-    const size_t cap = (size_t)zxc_compress_bound(SRC_SIZE) + 256;
+    const size_t cap = zxc_compress_bound(SRC_SIZE) + 256;
     uint8_t* const arc = malloc(cap);
     uint8_t* const st_out = malloc(2 * BS);
     uint8_t* const mt_out = malloc(2 * BS);
@@ -2292,8 +2315,7 @@ int test_seekable_mt_group_boundary(void) {
     do {
         if (!src || !arc || !st_out || !mt_out) break;
         gen_random_data(src, SRC_SIZE);
-        const zxc_compress_opts_t co = {.level = 1, .block_size = BS, .seekable = 1};
-        const int64_t csize = zxc_compress(src, SRC_SIZE, arc, cap, &co);
+        const int64_t csize = test_compress_cfg(src, SRC_SIZE, arc, cap, 1, BS, 0, 1);
         if (csize <= 0) {
             printf("  [FAIL] compress -> %lld\n", (long long)csize);
             break;
@@ -2355,14 +2377,13 @@ int test_seekable_forged_table_entry(void) {
     for (size_t b = 0; b < NB; b++)
         for (size_t i = 0; i < BS; i++) src[b * BS + i] = (uint8_t)('A' + b % 23 + (i % 7 == 0));
 
-    const size_t dst_cap = (size_t)zxc_compress_bound(SRC_SIZE) + 256;
+    const size_t dst_cap = zxc_compress_bound(SRC_SIZE) + 256;
     uint8_t* dst = malloc(dst_cap);
     if (!dst) {
         free(src);
         return 0;
     }
-    zxc_compress_opts_t opts = {.level = 1, .seekable = 1, .block_size = BS};
-    const int64_t csize = zxc_compress(src, SRC_SIZE, dst, dst_cap, &opts);
+    const int64_t csize = test_compress_cfg(src, SRC_SIZE, dst, dst_cap, 1, BS, 0, 1);
     free(src);
     if (csize <= 0) {
         printf("Failed: compress\n");

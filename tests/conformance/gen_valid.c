@@ -12,13 +12,14 @@
  *
  *   zxc_valid_gen [<vectors-dir>]    # defaults to tests/conformance/v<current>/valid
  *
- * After a format bump the corpus moves to a new tests/conformance/v<N>/: create it,
- * generate into it, then write its FORMAT_VERSION and vectors.sha256.
+ * After a format bump a new corpus goes in tests/conformance/v<N>/, beside the
+ * older ones it never replaces: create it, copy in the previous corpus's inputs
+ * (see README.md), generate into it, then write its FORMAT_VERSION and
+ * vectors.sha256.
  */
 
 #include <stdio.h>
 #include <stdlib.h>
-#include <string.h>
 
 #include "../../include/zxc_buffer.h"
 #include "../../include/zxc_dict.h"
@@ -41,7 +42,9 @@ static int generate(const char* dir, const valid_case_t* vc) {
     }
 
     /* The .zxd carries the content and its Huffman table; both feed the dict_id. */
-    zxc_compress_opts_t opts = vc->opts;
+    size_t dict_size = 0;
+    const void* dict = NULL;
+    const void* dict_huf = NULL;
     uint8_t* dict_buf = NULL;
     if (vc->dict) {
         snprintf(path, sizeof path, "%s/%s", dir, vc->dict);
@@ -52,8 +55,7 @@ static int generate(const char* dir, const valid_case_t* vc) {
             free(input);
             return -1;
         }
-        if (zxc_dict_load(dict_buf, dict_file_size, &opts.dict, &opts.dict_size, &opts.dict_huf,
-                          NULL) != 0) {
+        if (zxc_dict_load(dict_buf, dict_file_size, &dict, &dict_size, &dict_huf, NULL) != 0) {
             fprintf(stderr, "  FAIL %s: %s is not a valid dictionary\n", vc->name, path);
             free(dict_buf);
             free(input);
@@ -61,12 +63,13 @@ static int generate(const char* dir, const valid_case_t* vc) {
         }
     }
 
-    const size_t cap = (size_t)zxc_compress_bound(in_size) + 4096;
+    const size_t cap = zxc_compress_bound(in_size) + 4096;
     uint8_t* out = (uint8_t*)malloc(cap);
     if (!out) {
         fprintf(stderr, "  FAIL %s: out of memory\n", vc->name);
     } else {
-        const int64_t csize = zxc_compress(input, in_size, out, cap, &opts);
+        const int64_t csize =
+            recipe_compress(&vc->opts, dict, dict_size, dict_huf, input, in_size, out, cap);
         if (csize <= 0) {
             fprintf(stderr, "  FAIL %s: compress -> %s\n", vc->name, zxc_error_name((int)csize));
         } else {

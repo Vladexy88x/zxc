@@ -15,7 +15,7 @@ int test_seekable_mt_roundtrip(void) {
     if (!src) return 0;
     fill_seek_data(src, SRC_SIZE, 55);
 
-    const size_t dst_cap = (size_t)zxc_compress_bound(SRC_SIZE) + 1024;
+    const size_t dst_cap = zxc_compress_bound(SRC_SIZE) + 1024;
     uint8_t* dst = malloc(dst_cap);
     uint8_t* dec = malloc(SRC_SIZE);
     if (!dst || !dec) {
@@ -26,8 +26,7 @@ int test_seekable_mt_roundtrip(void) {
     }
 
     /* Compress with small blocks to create many blocks */
-    zxc_compress_opts_t opts = {.level = 3, .block_size = 64 * 1024, .seekable = 1};
-    const int64_t csize = zxc_compress(src, SRC_SIZE, dst, dst_cap, &opts);
+    const int64_t csize = test_compress_cfg(src, SRC_SIZE, dst, dst_cap, 3, 64 * 1024, 0, 1);
     if (csize <= 0) {
         printf("Failed: compress\n");
         free(src);
@@ -72,7 +71,7 @@ int test_seekable_mt_single_block(void) {
     if (!src) return 0;
     fill_seek_data(src, SRC_SIZE, 88);
 
-    const size_t dst_cap = (size_t)zxc_compress_bound(SRC_SIZE) + 1024;
+    const size_t dst_cap = zxc_compress_bound(SRC_SIZE) + 1024;
     uint8_t* dst = malloc(dst_cap);
     uint8_t* dec = malloc(SRC_SIZE);
     if (!dst || !dec) {
@@ -83,8 +82,7 @@ int test_seekable_mt_single_block(void) {
     }
 
     /* Compress with block_size >= SRC_SIZE => only 1 block */
-    zxc_compress_opts_t opts = {.level = 3, .block_size = 64 * 1024, .seekable = 1};
-    const int64_t csize = zxc_compress(src, SRC_SIZE, dst, dst_cap, &opts);
+    const int64_t csize = test_compress_cfg(src, SRC_SIZE, dst, dst_cap, 3, 64 * 1024, 0, 1);
     if (csize <= 0) {
         printf("Failed: compress\n");
         free(src);
@@ -129,15 +127,14 @@ int test_seekable_mt_random_access(void) {
     if (!src) return 0;
     fill_seek_data(src, SRC_SIZE, 11);
 
-    const size_t dst_cap = (size_t)zxc_compress_bound(SRC_SIZE) + 1024;
+    const size_t dst_cap = zxc_compress_bound(SRC_SIZE) + 1024;
     uint8_t* dst = malloc(dst_cap);
     if (!dst) {
         free(src);
         return 0;
     }
 
-    zxc_compress_opts_t opts = {.level = 3, .block_size = 64 * 1024, .seekable = 1};
-    const int64_t csize = zxc_compress(src, SRC_SIZE, dst, dst_cap, &opts);
+    const int64_t csize = test_compress_cfg(src, SRC_SIZE, dst, dst_cap, 3, 64 * 1024, 0, 1);
     if (csize <= 0) {
         printf("Failed: compress\n");
         free(src);
@@ -190,7 +187,7 @@ int test_seekable_mt_full_file(void) {
     if (!src) return 0;
     fill_seek_data(src, SRC_SIZE, 7);
 
-    const size_t dst_cap = (size_t)zxc_compress_bound(SRC_SIZE) + 1024;
+    const size_t dst_cap = zxc_compress_bound(SRC_SIZE) + 1024;
     uint8_t* dst = malloc(dst_cap);
     uint8_t* dec = malloc(SRC_SIZE);
     if (!dst || !dec) {
@@ -201,8 +198,7 @@ int test_seekable_mt_full_file(void) {
     }
 
     /* 16 blocks of 64K */
-    zxc_compress_opts_t opts = {.level = 3, .block_size = 64 * 1024, .seekable = 1};
-    const int64_t csize = zxc_compress(src, SRC_SIZE, dst, dst_cap, &opts);
+    const int64_t csize = test_compress_cfg(src, SRC_SIZE, dst, dst_cap, 3, 64 * 1024, 0, 1);
     if (csize <= 0) {
         printf("Failed: compress\n");
         free(src);

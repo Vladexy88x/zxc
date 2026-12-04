@@ -3,9 +3,9 @@ name: Code Quality
 on:
   workflow_dispatch:
   push:
-    branches: [ main ]
+    branches: [ main, 'release/**' ]
   pull_request:
-    branches: [ main, candidate ]
+    branches: [ main, 'release/**' ]
 
 permissions:
   contents: read
@@ -47,11 +47,11 @@ jobs:
         run: rustup component add rustfmt
 
       - name: Check Formatting
-        working-directory: wrappers/rust
+        working-directory: bindings/rust
         run: cargo fmt --all --check
 
       - name: Check Docs
-        working-directory: wrappers/rust
+        working-directory: bindings/rust
         run: cargo doc --workspace --no-deps
         env:
           RUSTDOCFLAGS: -D warnings
@@ -71,7 +71,7 @@ jobs:
 
       - name: Check Formatting
         run: |
-          unformatted=$(gofmt -l wrappers/go)
+          unformatted=$(gofmt -l bindings/go)
           if [ -n "$unformatted" ]; then
             echo "::error::gofmt would reformat:"; echo "$unformatted"
             exit 1
@@ -89,7 +89,7 @@ jobs:
         run: pipx install black==26.5.1
 
       - name: Check Formatting
-        run: black --check wrappers/python/src wrappers/python/tests
+        run: black --check bindings/python/src bindings/python/tests
 
   js-format:
     name: Code Quality - Prettier
@@ -102,10 +102,10 @@ jobs:
       - name: Check Formatting
         run: |
           npx --yes prettier@3.9.5 --check \
-            "wrappers/nodejs/lib/*.js" \
-            "wrappers/nodejs/test/*.js" \
-            "wrappers/wasm/*.mjs" \
-            "wrappers/wasm/zxc_wasm.js"
+            "bindings/nodejs/lib/*.js" \
+            "bindings/nodejs/test/*.js" \
+            "bindings/wasm/*.mjs" \
+            "bindings/wasm/zxc_wasm.js"
 
   man-page:
     name: Code Quality - Man page
@@ -155,6 +155,7 @@ jobs:
           cppcheck --project=build_x86/compile_commands.json \
             --enable=all \
             --suppress=missingIncludeSystem --suppress=*:src/lib/vendors/rapidhash.h \
+            --suppressions-list=.github/cppcheck-tests.supp \
             --check-level=exhaustive \
             --inline-suppr \
             --error-exitcode=1 \
@@ -165,6 +166,7 @@ jobs:
           cppcheck --project=build_arm/compile_commands.json \
             --enable=all \
             --suppress=missingIncludeSystem --suppress=*:src/lib/vendors/rapidhash.h \
+            --suppressions-list=.github/cppcheck-tests.supp \
             --check-level=exhaustive \
             --inline-suppr \
             --error-exitcode=1 \
@@ -187,7 +189,7 @@ jobs:
         run: |
           mkdir -p build_clang
 
-          scan-build cmake -S . -B build_clang -DCMAKE_BUILD_TYPE=Debug
+          scan-build cmake -S . -B build_clang -DCMAKE_BUILD_TYPE=Debug -DZXC_NATIVE_ARCH=OFF
           scan-build --status-bugs cmake --build build_clang
 
       - name: Build for Valgrind (Debug)
@@ -197,12 +199,30 @@ jobs:
 
       - name: Valgrind Memory Check
         working-directory: build_valgrind
+        shell: bash
         run: |
-          valgrind --leak-check=full \
-                   --show-leak-kinds=all \
-                   --track-origins=yes \
-                   --error-exitcode=1 \
-                   ./zxc_test
+          # One memcheck process per test, $(nproc) at a time; each test's time is logged.
+          mkdir -p vg
+          rc=0
+          # shellcheck disable=SC2016 # $1 and $EPOCHREALTIME expand in the child shell
+          ./zxc_test --list | xargs -P "$(nproc)" -I{} bash -c '
+            s=$EPOCHREALTIME
+            valgrind --leak-check=full --show-leak-kinds=all --track-origins=yes \
+                     --error-exitcode=1 --log-file=vg/$1.vg ./zxc_test -e "$1" > vg/$1.out 2>&1
+            rc=$?
+            awk -v a="$s" -v b="$EPOCHREALTIME" -v t="$1" -v rc="$rc" \
+                "BEGIN { printf \"%7.1fs  %s%s\n\", b - a, t, rc ? \"  FAILED\" : \"\" }"
+            exit $(( rc != 0 ))
+          ' _ {} | tee vg/times.txt || rc=$?
+
+          echo "::group::Slowest tests"
+          sort -rn vg/times.txt | head -20
+          echo "::endgroup::"
+          awk '/FAILED$/ { print $2 }' vg/times.txt | while read -r t; do
+            echo "::error::$t failed under valgrind"
+            cat "vg/$t.out" "vg/$t.vg"
+          done
+          exit "$rc"
 
       - name: Rapidhash resolution is enforced at configure time
         shell: bash

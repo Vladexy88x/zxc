@@ -23,6 +23,7 @@ if(PROJECT_IS_TOP_LEVEL AND NOT ZXC_MULTI_CONFIG AND NOT CMAKE_BUILD_TYPE
     message(STATUS "zxc: no CMAKE_BUILD_TYPE given, defaulting to Release")
 endif()
 
+include(GNUInstallDirs)     # CMAKE_INSTALL_* paths
 include(zxcOptions)         # Build options
 include(zxcPlatform)        # Target architecture + Emscripten/WASM overrides
 include(zxcCompilerFlags)   # C standard, LTO/PGO, per-target flag helpers
@@ -68,12 +69,12 @@ add_library(zxc::zxc_lib ALIAS zxc_lib)
 # ABI Versioning (Debian/Linux shared libraries)
 # =============================================================================
 # Increment this number ONLY when breaking the ABI.
-set(ZXC_SOVERSION 5)
+set(ZXC_SOVERSION 6)
 
 set_target_properties(zxc_lib PROPERTIES
     OUTPUT_NAME zxc
     PREFIX lib
-    VERSION ${PROJECT_VERSION}
+    VERSION ${ZXC_SOVERSION}.${PROJECT_VERSION_MINOR}.${PROJECT_VERSION_PATCH}
     SOVERSION ${ZXC_SOVERSION}
 )
 
@@ -81,7 +82,7 @@ set_target_properties(zxc_lib PROPERTIES
 target_include_directories(zxc_lib
     PUBLIC
         $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
-        $<INSTALL_INTERFACE:include>
+        $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>
     PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/src/lib
         ${RAPIDHASH_INCLUDE_DIR}
@@ -117,7 +118,7 @@ endif()
 zxc_apply_lib_flags(zxc_lib)
 
 if(NOT MSVC)
-    target_compile_options(zxc_lib PRIVATE $<$<BOOL:${ZXC_NATIVE_ARCH}>:-march=native>)
+    target_compile_options(zxc_lib PRIVATE ${ZXC_NATIVE_FLAGS})
 
     # Code generation policy: the parent's business when vendored. Kept off the
     # variant objects, whose emitted code must not move.

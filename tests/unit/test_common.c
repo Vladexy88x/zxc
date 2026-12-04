@@ -55,6 +55,30 @@ void gen_lz_data(uint8_t* const buf, const size_t size) {
     for (size_t i = 0; i < size; i++) buf[i] = pattern[i % pat_len];
 }
 
+void gen_split_data(uint8_t* const buf, const size_t size) {
+    uint32_t st = 0x9E3779B9U;
+    uint8_t src[96];  // shared match source; back-references clear the distance floor
+    for (size_t k = 0; k < sizeof(src); k++) {
+        st = st * 1103515245U + 12345U;
+        src[k] = (uint8_t)(st >> 16);
+    }
+    size_t n = 0;
+    for (size_t k = 0; k < sizeof(src) && n < size; k++) buf[n++] = src[k];
+    while (n < size) {
+        st = st * 1103515245U + 12345U;
+        const size_t lit = (st >> 16) % 8U;  // 0-7 literals, LL mostly inline
+        for (size_t k = 0; k < lit && n < size; k++) {
+            st = st * 1103515245U + 12345U;
+            buf[n++] = (uint8_t)(st >> 16);
+        }
+        st = st * 1103515245U + 12345U;
+        // ~1 in 4 matches escapes the ML field (20-160 bytes); the rest stay inline.
+        const size_t m =
+            ((st >> 16) % 4U == 0U) ? 20U + ((st >> 18) % 141U) : 6U + ((st >> 18) % 14U);
+        for (size_t k = 0; k < m && n < size; k++) buf[n++] = src[k % sizeof(src)];
+    }
+}
+
 // Generates a regular numeric sequence (integer-pattern round-trip input)
 void gen_num_data(uint8_t* const buf, const size_t size) {
     // Fill with 32-bit integers
@@ -166,9 +190,20 @@ int test_round_trip(const char* test_name, const uint8_t* input, size_t size, in
     fwrite(input, 1, size, f_in);
     fseek(f_in, 0, SEEK_SET);
 
-    zxc_compress_opts_t _sco1 = {
-        .n_threads = 1, .level = level, .checksum_enabled = checksum_enabled};
-    if (zxc_stream_compress(f_in, f_comp, &_sco1) < 0) {
+    zxc_cctx* const cfg = zxc_create_cctx();
+    if (!cfg || zxc_cctx_set_param(cfg, ZXC_C_THREADS, 1) != ZXC_OK ||
+        zxc_cctx_set_param(cfg, ZXC_C_LEVEL, level) != ZXC_OK ||
+        zxc_cctx_set_param(cfg, ZXC_C_CHECKSUM, checksum_enabled) != ZXC_OK) {
+        printf("Compression setup failed!\n");
+        zxc_free_cctx(cfg);
+        fclose(f_in);
+        fclose(f_comp);
+        fclose(f_decomp);
+        return 0;
+    }
+    const int64_t crc = zxc_stream_compress(f_in, f_comp, cfg);
+    zxc_free_cctx(cfg);
+    if (crc < 0) {
         printf("Compression Failed!\n");
         fclose(f_in);
         fclose(f_comp);
@@ -181,8 +216,19 @@ int test_round_trip(const char* test_name, const uint8_t* input, size_t size, in
            (double)size / (comp_size > 0 ? comp_size : 1));
     fseek(f_comp, 0, SEEK_SET);
 
-    zxc_decompress_opts_t _sdo2 = {.n_threads = 1, .checksum_enabled = checksum_enabled};
-    if (zxc_stream_decompress(f_comp, f_decomp, &_sdo2) < 0) {
+    zxc_dctx* const dcfg = zxc_create_dctx();
+    if (!dcfg || zxc_dctx_set_param(dcfg, ZXC_D_THREADS, 1) != ZXC_OK ||
+        zxc_dctx_set_param(dcfg, ZXC_D_CHECKSUM, checksum_enabled) != ZXC_OK) {
+        printf("Decompression setup failed!\n");
+        zxc_free_dctx(dcfg);
+        fclose(f_in);
+        fclose(f_comp);
+        fclose(f_decomp);
+        return 0;
+    }
+    const int64_t drc = zxc_stream_decompress(f_comp, f_decomp, dcfg);
+    zxc_free_dctx(dcfg);
+    if (drc < 0) {
         printf("Decompression Failed!\n");
         fclose(f_in);
         fclose(f_comp);
@@ -200,7 +246,7 @@ int test_round_trip(const char* test_name, const uint8_t* input, size_t size, in
     }
 
     fseek(f_decomp, 0, SEEK_SET);
-    uint8_t* out_buf = malloc(size > 0 ? size : 1);
+    uint8_t* out_buf = test_malloc(size > 0 ? size : 1);
 
     if (fread(out_buf, 1, size, f_decomp) != size) {
         printf("Read validation failed (incomplete read)!\n");
@@ -227,4 +273,38 @@ int test_round_trip(const char* test_name, const uint8_t* input, size_t size, in
     fclose(f_comp);
     fclose(f_decomp);
     return 1;
+}
+
+int64_t test_compress_cfg(const void* src, const size_t n, void* dst, const size_t cap,
+                          const int level, const size_t block_size, const int checksum,
+                          const int seekable) {
+    zxc_cctx* const c = zxc_create_cctx();
+    if (!c) return ZXC_ERROR_MEMORY;
+    int rc = zxc_cctx_set_param(c, ZXC_C_LEVEL, level);
+    if (rc == ZXC_OK) rc = zxc_cctx_set_param(c, ZXC_C_BLOCK_SIZE, (int64_t)block_size);
+    if (rc == ZXC_OK) rc = zxc_cctx_set_param(c, ZXC_C_CHECKSUM, checksum);
+    if (rc == ZXC_OK) rc = zxc_cctx_set_param(c, ZXC_C_SEEKABLE, seekable);
+    const int64_t r = rc == ZXC_OK ? zxc_compress_cctx(c, src, n, dst, cap) : rc;
+    zxc_free_cctx(c);
+    return r;
+}
+
+int64_t test_compress_decode_speed(const void* src, const size_t n, void* dst, const size_t cap,
+                                   const int level, const int budget) {
+    zxc_cctx* const c = zxc_create_cctx();
+    if (!c) return ZXC_ERROR_MEMORY;
+    int rc = zxc_cctx_set_param(c, ZXC_C_LEVEL, level);
+    if (rc == ZXC_OK) rc = zxc_cctx_set_param(c, ZXC_C_FAVOR_DECODE_SPEED, budget);
+    const int64_t r = rc == ZXC_OK ? zxc_compress_cctx(c, src, n, dst, cap) : rc;
+    zxc_free_cctx(c);
+    return r;
+}
+
+int64_t test_decompress_verified(const void* src, const size_t n, void* dst, const size_t cap) {
+    zxc_dctx* const d = zxc_create_dctx();
+    if (!d) return ZXC_ERROR_MEMORY;
+    const int rc = zxc_dctx_set_param(d, ZXC_D_CHECKSUM, 1);
+    const int64_t r = rc == ZXC_OK ? zxc_decompress_dctx(d, src, n, dst, cap) : rc;
+    zxc_free_dctx(d);
+    return r;
 }

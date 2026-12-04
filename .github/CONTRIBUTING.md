@@ -47,6 +47,8 @@ To maintain legal clarity and recognize all contributors, every new source file 
 | `.h` | `/* SPDX-License-Identifier: BSD-3-Clause */` |
 | `.py`, `.pyi`, `.sh`, `.cmake`, `.cmake.in`, `CMakeLists.txt`, `Makefile`, `Kbuild`, `meson.build`, `meson_options.txt`, `Dockerfile` | `# SPDX-License-Identifier: BSD-3-Clause` |
 
+The copyright line carries no year. A file you write from scratch may name you instead: `Copyright (c) <Name> and contributors.`
+
 For example, in a `.c` file:
 
 ```C
@@ -100,11 +102,112 @@ clang-format -i src/lib/*.c include/*.h
 
 ## Submitting Changes
 
-1. Fork and create a feature branch
+1. Fork and create a short-lived topic branch from `main` (`feat/...`, `fix/...`, `perf/...`, `docs/...`)
 2. Add tests for new functionality
 3. Ensure CI passes (build, tests, benchmarks)
 4. Sign your commits with `-s`
 5. Open a PR to `main`
+
+Always target `main`, including for bug fixes. Backporting a fix to a maintenance
+branch is done by the maintainers after it has landed on `main` (see below).
+Only open a PR against a `release/*` branch when a maintainer asks for it.
+
+## Use of AI Tools
+
+AI-assisted contributions are welcome, under the same rules as any other:
+
+- **You are the author.** Review, understand and test everything you submit,
+  and be ready to explain it during review.
+- **The DCO still applies.** Do not submit generated code that may reproduce
+  third-party code under an incompatible license.
+- **Verify claims.** Benchmark numbers and technical statements must be
+  checked, not copied from model output.
+- **Disclose significant use** briefly in the PR description. Routine help
+  (autocompletion, rewording) does not need to be mentioned.
+
+Unreviewed, low-effort AI-generated PRs or issues may be closed without detailed review.
+
+## Branches and Releases
+
+### Branches
+
+| Branch | Purpose |
+|---|---|
+| `main` | Default branch. All development lands here; it becomes the next minor release. |
+| `release/X.Y` | Maintenance branch for the `X.Y` line, created from the `vX.Y.0` tag. Receives fixes only, never features. |
+| `bump/vX.Y.Z` | Short-lived branch preparing a release (version bump, CHANGELOG). Merged by PR, then deleted. |
+| `feat/*`, `fix/*`, `perf/*`, `docs/*`... | Short-lived topic branches, merged into `main` by PR. |
+
+`main` and `release/*` are protected: CI must pass, history is never rewritten,
+and tags are never moved or deleted. Downstream projects (ClickHouse, distribution
+packages, forks) pin exact commits and tags, so every published commit must stay
+reachable.
+
+### Versioning and compatibility
+
+ZXC follows [Semantic Versioning](https://semver.org/) for its public API and
+CLI. Format v9 is frozen as of 1.0.0, and a later format version is added alongside
+it, never in its place: a decoder that implements format version N reads every
+version from 9 to N, whatever its major version, and rejects any version above N
+([`FORMAT.md`](../docs/FORMAT.md) §10.3).
+
+- **Patch** (`1.0.1`): bug fixes and security fixes only. No new API, no change
+  to the compressed output that would affect existing readers.
+- **Minor** (`1.1.0`): new features and API additions, backward compatible.
+- **Major** (`2.0.0`): breaking changes to the API. These are not merged into
+  `main` until a 2.0 is planned. Dropping a format version is not one of them.
+
+### Where changes go
+
+| Change | Lands on | Then |
+|---|---|---|
+| Feature | `main` | Released in the next minor version |
+| Bug fix | `main` | Backported to the supported `release/X.Y` branch if it affects that line |
+| Security fix | `main` (or privately, see [SECURITY.md](SECURITY.md)) | Backported, then released as a patch |
+| Breaking change | Not merged until a 2.0 is planned | |
+
+Fixes always land on `main` first, so that no fix is lost in a later release.
+In the rare case where a fix cannot apply to `main` (the affected code no longer
+exists there), it is made directly on the `release/X.Y` branch and the PR says why.
+
+### Supported versions
+
+Only the latest minor release line receives bug fixes. The previous line may
+receive security fixes at the maintainers' discretion. See
+[SECURITY.md](SECURITY.md) for the current list.
+
+### Release process (maintainers)
+
+**Minor or major release (`vX.Y.0`), from `main`:**
+
+```bash
+git switch -c bump/vX.Y.0 main
+# bump versions, regenerate CHANGELOG, open a PR to main and merge it
+git fetch origin
+git tag -s vX.Y.0 -m "vX.Y.0" <merge-commit>   # the bump PR's, on main
+git push origin vX.Y.0
+git branch release/X.Y vX.Y.0
+git push origin release/X.Y
+```
+
+Then publish the GitHub release from the tag.
+
+**Patch release (`vX.Y.Z`), from `release/X.Y`:**
+
+```bash
+git switch -c bump/vX.Y.Z origin/release/X.Y
+git cherry-pick -x -s <sha-on-main> [<sha-on-main> ...]   # oldest first
+# bump versions, regenerate CHANGELOG, open a PR to release/X.Y and merge it
+git fetch origin
+git tag -s vX.Y.Z -m "vX.Y.Z" <merge-commit>   # the bump PR's, on release/X.Y
+git push origin vX.Y.Z
+```
+
+`-x` records the original commit (`(cherry picked from commit ...)`), which keeps
+backports traceable. When publishing the GitHub release for a patch on an older
+line (that is, when a newer minor already exists), untick **Set as the latest
+release**. If it stays ticked, the `Build & Release` workflow marks the newest
+version as latest again once the release is published.
 
 ## Reporting Issues
 

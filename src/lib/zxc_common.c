@@ -23,26 +23,6 @@
 // ============================================================================
 
 /**
- * @brief Returns @c sizeof(zxc_compress_opts_t) for ABI-safe allocation.
- *
- * Public API; see @c zxc_buffer.h. Lets callers (other languages, or a
- * different library version) size the options struct without knowing its layout.
- *
- * @return Size of @ref zxc_compress_opts_t in bytes.
- */
-size_t zxc_compress_opts_size(void) { return sizeof(zxc_compress_opts_t); }
-
-/**
- * @brief Returns @c sizeof(zxc_decompress_opts_t) for ABI-safe allocation.
- *
- * Public API; see @c zxc_buffer.h. Lets callers (other languages, or a
- * different library version) size the options struct without knowing its layout.
- *
- * @return Size of @ref zxc_decompress_opts_t in bytes.
- */
-size_t zxc_decompress_opts_size(void) { return sizeof(zxc_decompress_opts_t); }
-
-/**
  * @brief Returns @c sizeof(zxc_frame_info_t) for ABI-safe mirroring.
  *
  * Public API; see @c zxc_buffer.h.
@@ -187,7 +167,7 @@ static zxc_cctx_layout_t compute_cctx_layout(const size_t chunk_size, const int 
 
         // opt_scratch (level >= ZXC_LEVEL_DENSITY): the optimal parser's DP arrays,
         // reused transiently by the code-length builder and its nudge, so sized to
-        // the larger demand. Keep in sync with zxc_estimate_cctx_size() and its
+        // the larger demand. Keep in sync with zxc_estimate_cctx_memory() and its
         // consumer in zxc_compress.c.
         if (level >= ZXC_LEVEL_DENSITY) {
             size_t sz_dp;
@@ -326,6 +306,30 @@ int zxc_cctx_init_in_workspace(zxc_cctx_t* RESTRICT ctx, void* RESTRICT workspac
     return ZXC_OK;
 }
 
+#define ZXC_DICT_SNAP_HDR_SIZE ((sizeof(zxc_dict_snap_t) + 7) & ~(size_t)7)
+
+size_t zxc_dict_snap_size(const size_t dict_size) {
+    // List positions are 16-bit.
+    if (dict_size < ZXC_LZ_MIN_MATCH_LEN || dict_size > ZXC_DICT_SIZE_MAX) return 0;
+    return ZXC_DICT_SNAP_HDR_SIZE + ZXC_DICT_SNAP_TABLES_SIZE + dict_size * sizeof(uint16_t) +
+           dict_size;
+}
+
+/** @brief Empty snapshot for dictionaries up to @p dict_size bytes, or NULL. */
+static zxc_dict_snap_t* zxc_dict_snap_create(const size_t dict_size) {
+    const size_t total = zxc_dict_snap_size(dict_size);
+    if (total == 0) return NULL;
+    uint8_t* const mem = (uint8_t*)ZXC_MALLOC(total);
+    if (UNLIKELY(!mem)) return NULL;  // LCOV_EXCL_LINE
+    zxc_dict_snap_t* const snap = (zxc_dict_snap_t*)mem;
+    ZXC_MEMSET(snap, 0, sizeof(*snap));
+    snap->capacity = dict_size;
+    snap->tables = mem + ZXC_DICT_SNAP_HDR_SIZE;
+    snap->chain = (uint16_t*)(snap->tables + ZXC_DICT_SNAP_TABLES_SIZE);
+    snap->dict = (uint8_t*)(snap->chain + dict_size);
+    return snap;
+}
+
 /**
  * @brief Initialises a compression / decompression context, allocating the
  *        persistent buffer with @c ZXC_ALIGNED_MALLOC.
@@ -338,6 +342,8 @@ int zxc_cctx_init_in_workspace(zxc_cctx_t* RESTRICT ctx, void* RESTRICT workspac
  */
 int zxc_cctx_init(zxc_cctx_t* RESTRICT ctx, const size_t chunk_size, const int mode,
                   const int level, const int checksum_enabled, const size_t dict_size) {
+    // Cleared first, so that zxc_cctx_free is safe after a failure.
+    ZXC_MEMSET(ctx, 0, sizeof(*ctx));
     if (UNLIKELY(chunk_size == 0)) return ZXC_ERROR_NULL_INPUT;
     // Heap contexts defer the decode-side entropy scratch to the first entropy
     // section; static workspaces must have it already, they may never allocate.
@@ -359,6 +365,8 @@ int zxc_cctx_init(zxc_cctx_t* RESTRICT ctx, const size_t chunk_size, const int m
     }
     // Library-owned buffer: record the allocation so zxc_cctx_free frees it.
     ctx->memory_block = mem;
+    // Allocated with the workspace, so that blocks never allocate.
+    if (mode == 1) ctx->dict_snap = zxc_dict_snap_create(dict_size);
     return ZXC_OK;
 }
 
@@ -406,6 +414,9 @@ void zxc_cctx_free(zxc_cctx_t* ctx) {
         ZXC_ALIGNED_FREE(ctx->entropy_block);
         ctx->entropy_block = NULL;
     }
+    ZXC_FREE(ctx->dict_snap);
+    ctx->dict_snap = NULL;
+    ctx->dict_buffer_gen = 0;
 
     ctx->lit_buffer = NULL;
     ctx->hash_table = NULL;
@@ -484,7 +495,8 @@ int zxc_cctx_attach_dict_huf(zxc_cctx_t* RESTRICT ctx, const uint8_t* RESTRICT l
  * Reserved (7) | Checksum-16 (2).
  */
 int zxc_write_file_header(uint8_t* RESTRICT dst, const size_t dst_capacity, const size_t chunk_size,
-                          const int has_checksum, const uint32_t dict_id, const int has_seek) {
+                          const int has_checksum, const int has_dict, const uint32_t dict_id,
+                          const int has_seek) {
     if (UNLIKELY(dst_capacity < ZXC_FILE_HEADER_SIZE)) return ZXC_ERROR_DST_TOO_SMALL;
 
     zxc_store_le32(dst, ZXC_MAGIC_WORD);
@@ -494,13 +506,13 @@ int zxc_write_file_header(uint8_t* RESTRICT dst, const size_t dst_capacity, cons
     dst[5] = (uint8_t)zxc_log2_u32((uint32_t)chunk_size);
 
     uint8_t flags = has_checksum ? (ZXC_FILE_FLAG_HAS_CHECKSUM | ZXC_CHECKSUM_RAPIDHASH) : 0;
-    if (dict_id != 0) flags |= ZXC_FILE_FLAG_HAS_DICTIONARY;
+    if (has_dict) flags |= ZXC_FILE_FLAG_HAS_DICTIONARY;
     if (has_seek) flags |= ZXC_FILE_FLAG_HAS_SEEK_TABLE;
     dst[6] = flags;
 
     // Bytes 7-13: Reserved / Dictionary ID
     ZXC_MEMSET(dst + 7, 0, 7);
-    if (dict_id != 0) zxc_store_le32(dst + 7, dict_id);
+    if (has_dict) zxc_store_le32(dst + 7, dict_id);
 
     // Bytes 14-15: Header Checksum (16-bit)
     zxc_file_header_sign(dst);
@@ -515,7 +527,8 @@ int zxc_write_file_header(uint8_t* RESTRICT dst, const size_t dst_capacity, cons
  */
 int zxc_read_file_header(const uint8_t* RESTRICT src, const size_t src_size,
                          size_t* RESTRICT out_block_size, int* RESTRICT out_has_checksum,
-                         uint32_t* RESTRICT out_dict_id, int* RESTRICT out_has_seek) {
+                         int* RESTRICT out_has_dict, uint32_t* RESTRICT out_dict_id,
+                         int* RESTRICT out_has_seek) {
     if (UNLIKELY(src_size < ZXC_FILE_HEADER_SIZE)) return ZXC_ERROR_SRC_TOO_SMALL;
     if (UNLIKELY(zxc_le32(src) != ZXC_MAGIC_WORD)) return ZXC_ERROR_BAD_MAGIC;
     if (UNLIKELY(src[4] != ZXC_FILE_FORMAT_VERSION)) return ZXC_ERROR_BAD_VERSION;
@@ -533,7 +546,8 @@ int zxc_read_file_header(const uint8_t* RESTRICT src, const size_t src_size,
     // Reserved: flag bit 4, bytes 7-13 minus the dict_id (7-10).
     if (UNLIKELY(src[6] & ZXC_FILE_FLAG_RESERVED)) return ZXC_ERROR_BAD_HEADER;
     uint8_t rsv = 0;
-    for (size_t i = (src[6] & ZXC_FILE_FLAG_HAS_DICTIONARY) ? 11 : 7; i < 14; i++) rsv |= src[i];
+    const int has_dict = (src[6] & ZXC_FILE_FLAG_HAS_DICTIONARY) ? 1 : 0;
+    for (size_t i = has_dict ? 11 : 7; i < 14; i++) rsv |= src[i];
     if (UNLIKELY(rsv != 0)) return ZXC_ERROR_BAD_HEADER;
 
     if (out_block_size) {
@@ -544,7 +558,9 @@ int zxc_read_file_header(const uint8_t* RESTRICT src, const size_t src_size,
         *out_block_size = (size_t)1U << code;
     }
     if (out_has_checksum) *out_has_checksum = (src[6] & ZXC_FILE_FLAG_HAS_CHECKSUM) ? 1 : 0;
-    if (out_dict_id) *out_dict_id = (src[6] & ZXC_FILE_FLAG_HAS_DICTIONARY) ? zxc_le32(src + 7) : 0;
+    // The flag alone tells whether a dictionary is needed: its id may be 0.
+    if (out_has_dict) *out_has_dict = has_dict;
+    if (out_dict_id) *out_dict_id = has_dict ? zxc_le32(src + 7) : 0;
     if (out_has_seek) *out_has_seek = (src[6] & ZXC_FILE_FLAG_HAS_SEEK_TABLE) ? 1 : 0;
 
     return ZXC_OK;
@@ -572,7 +588,7 @@ int zxc_container_next(const zxc_scan_src_t* src, const uint64_t pos) {
 }
 
 int zxc_scan_frame(const zxc_scan_src_t* src, const uint64_t end, uint64_t* start,
-                   zxc_frame_info_t* info, size_t* footer_len) {
+                   zxc_frame_info_t* info, size_t* footer_len, int* has_dict) {
     uint8_t h[ZXC_FILE_HEADER_SIZE];
     int rc;
     // Too short for a frame: what is left starts the input, its header speaks first.
@@ -595,7 +611,7 @@ int zxc_scan_frame(const zxc_scan_src_t* src, const uint64_t end, uint64_t* star
     rc = zxc_scan_read(src, at, h, sizeof(h));
     if (UNLIKELY(rc != ZXC_OK)) return rc;
     const size_t tl = zxc_frame_tail_len(frame);
-    rc = zxc_read_frame_info(h, tail + sizeof(tail) - tl, tl, frame, info, footer_len);
+    rc = zxc_read_frame_info(h, tail + sizeof(tail) - tl, tl, frame, info, footer_len, has_dict);
     // Past the first frame, a wrong magic word is a broken container.
     if (UNLIKELY(rc == ZXC_ERROR_BAD_MAGIC && at != 0)) return ZXC_ERROR_CORRUPT_DATA;
     if (UNLIKELY(rc != ZXC_OK)) return rc;
@@ -611,7 +627,7 @@ int zxc_scan_whole_frame(const zxc_scan_src_t* src, zxc_frame_info_t* info, size
     rc = zxc_short_input_verdict(h, n);  // the header speaks first
     if (UNLIKELY(rc != ZXC_ERROR_SRC_TOO_SMALL || src->size < ZXC_FRAME_MIN_SIZE)) return rc;
     uint64_t start = 0;
-    rc = zxc_scan_frame(src, src->size, &start, info, footer_len);
+    rc = zxc_scan_frame(src, src->size, &start, info, footer_len, NULL);
     return rc == ZXC_OK && start != 0 ? ZXC_ERROR_CORRUPT_DATA : rc;
 }
 
@@ -623,22 +639,22 @@ int zxc_scan_container(const zxc_scan_src_t* src, const size_t req_chunk,
     const size_t n = src->size < sizeof(h) ? (size_t)src->size : sizeof(h);
     size_t chunk = 0;
     int hrc = zxc_scan_read(src, 0, h, n);
-    if (hrc == ZXC_OK) hrc = zxc_read_file_header(h, n, &chunk, NULL, NULL, NULL);
+    if (hrc == ZXC_OK) hrc = zxc_read_file_header(h, n, &chunk, NULL, NULL, NULL, NULL);
     if (UNLIKELY(hrc != ZXC_OK)) return hrc;
 
     uint64_t end = src->size;
     do {
         zxc_frame_info_t fi;
         uint64_t start = 0;
-        const int rc = zxc_scan_frame(src, end, &start, &fi, NULL);
+        int has_dict = 0;
+        const int rc = zxc_scan_frame(src, end, &start, &fi, NULL, &has_dict);
         if (UNLIKELY(rc != ZXC_OK)) return rc;
         if (UNLIKELY(req_chunk && fi.block_size != req_chunk)) return ZXC_ERROR_BAD_BLOCK_SIZE;
         if (UNLIKELY(fi.decompressed_size > UINT64_MAX - info->dsize))
             return ZXC_ERROR_CORRUPT_DATA;
         info->dsize += fi.decompressed_size;
         info->frames++;
-        info->first_dict_id = fi.dict_id;  // walking back, the last one seen is first
-        if (fi.dict_id) info->uses_dict = 1;
+        info->uses_dict |= has_dict;
         end = start;
     } while (end > 0);
     return ZXC_OK;
@@ -651,12 +667,15 @@ int zxc_scan_container(const zxc_scan_src_t* src, const size_t req_chunk,
  * @p total bytes and whose size the blocks could hold.
  */
 int zxc_read_frame_info(const uint8_t* header, const uint8_t* tail, const size_t tail_len,
-                        const uint64_t total, zxc_frame_info_t* info, size_t* footer_len) {
+                        const uint64_t total, zxc_frame_info_t* info, size_t* footer_len,
+                        int* has_dict) {
     size_t chunk = 0;
     int cs = 0;
     int seek = 0;
+    int hd = 0;
     uint32_t did = 0;
-    const int hrc = zxc_read_file_header(header, ZXC_FILE_HEADER_SIZE, &chunk, &cs, &did, &seek);
+    const int hrc =
+        zxc_read_file_header(header, ZXC_FILE_HEADER_SIZE, &chunk, &cs, &hd, &did, &seek);
     if (UNLIKELY(hrc != ZXC_OK)) return hrc;
 
     uint64_t stored = 0;
@@ -680,6 +699,7 @@ int zxc_read_frame_info(const uint8_t* header, const uint8_t* tail, const size_t
     info->has_checksum = (uint8_t)cs;
     info->has_seek_table = (uint8_t)seek;
     if (footer_len) *footer_len = flen;
+    if (has_dict) *has_dict = hd;
     return ZXC_OK;
 }
 
@@ -709,11 +729,7 @@ int zxc_read_block_header(const uint8_t* RESTRICT src, const size_t src_size,
                           zxc_block_header_t* RESTRICT bh) {
     if (UNLIKELY(src_size < ZXC_BLOCK_HEADER_SIZE)) return ZXC_ERROR_SRC_TOO_SMALL;
 
-    uint8_t temp[ZXC_BLOCK_HEADER_SIZE];
-    ZXC_MEMCPY(temp, src, ZXC_BLOCK_HEADER_SIZE);
-    temp[7] = 0;  // Zero out checksum byte before hashing
-    if (UNLIKELY(src[7] != zxc_hash8(temp))) return ZXC_ERROR_BAD_HEADER;
-    if (UNLIKELY((src[1] | src[2]) != 0)) return ZXC_ERROR_BAD_HEADER;
+    if (UNLIKELY(!zxc_block_header_ok(src))) return ZXC_ERROR_BAD_HEADER;
 
     bh->block_type = src[0];
     bh->block_flags = src[1];
@@ -1032,68 +1048,77 @@ int zxc_read_pak_header(const uint8_t* RESTRICT src, const size_t len,
  * The block count is derived from @ref ZXC_BLOCK_SIZE_MIN (4 KB) to
  * guarantee the bound holds for all valid block sizes and seekable mode.
  */
-uint64_t zxc_compress_bound(const size_t input_size) {
-    // Guard against uint64 overflow when summing per-block overhead
-    // across very large inputs (input_size approaching SIZE_MAX).
-    if (UNLIKELY(input_size > (SIZE_MAX - (SIZE_MAX >> 8)))) return 0;
-    uint64_t n = ((uint64_t)input_size + ZXC_BLOCK_SIZE_MIN - 1) / ZXC_BLOCK_SIZE_MIN;
+size_t zxc_compress_bound(const size_t input_size) {
+    // n <= 2^52 even for a 64-bit size_t, so the overhead sum fits a uint64.
+    uint64_t n = (uint64_t)input_size / ZXC_BLOCK_SIZE_MIN + (input_size % ZXC_BLOCK_SIZE_MIN != 0);
     if (n == 0) n = 1;
-    return ZXC_FILE_HEADER_SIZE +
-           (n * (ZXC_BLOCK_HEADER_SIZE + ZXC_BLOCK_CHECKSUM_SIZE + ZXC_BLOCK_FORMAT_OVERHEAD)) +
-           (uint64_t)input_size + ZXC_BLOCK_HEADER_SIZE + /* EOF block */
-           ZXC_BLOCK_HEADER_SIZE +                        /* SEK block header (seekable) */
-           zxc_seek_table_bytes(n) +                      /* SEK groups (seekable) */
-           ZXC_FOOTER_MAX_SIZE_WITH_DIGEST;               /* optional digest + footer */
+    const uint64_t overhead =
+        ZXC_FILE_HEADER_SIZE +
+        (n * (ZXC_BLOCK_HEADER_SIZE + ZXC_BLOCK_CHECKSUM_SIZE + ZXC_BLOCK_FORMAT_OVERHEAD)) +
+        ZXC_BLOCK_HEADER_SIZE +          /* EOF block */
+        ZXC_BLOCK_HEADER_SIZE +          /* SEK block header (seekable) */
+        zxc_seek_table_bytes(n) +        /* SEK groups (seekable) */
+        ZXC_FOOTER_MAX_SIZE_WITH_DIGEST; /* optional digest + footer */
+    // The bound is a buffer size: input + overhead must fit a size_t.
+    if (UNLIKELY(overhead > (uint64_t)(SIZE_MAX - input_size))) return 0;
+    return input_size + (size_t)overhead;
 }
 
 /**
  * @brief Returns the maximum compressed size for a single block (no file framing).
  */
-uint64_t zxc_compress_block_bound(const size_t input_size) {
+size_t zxc_compress_block_bound(const size_t input_size) {
     // Mirrors the Block API contract: outside [1, ZXC_BLOCK_SIZE_MAX] the call
     // would fail anyway, so the bound is undefined and 0 says "unusable". The cap
     // also makes the addition below trivially overflow-free.
     if (UNLIKELY(input_size == 0 || input_size > ZXC_BLOCK_SIZE_MAX)) return 0;
     // Outer block header + payload (worst case: incompressible, raw bytes)
     // + inner format overhead + optional checksum.
-    return (uint64_t)ZXC_BLOCK_HEADER_SIZE + (uint64_t)input_size + ZXC_BLOCK_FORMAT_OVERHEAD +
-           ZXC_BLOCK_CHECKSUM_SIZE;
+    return ZXC_BLOCK_HEADER_SIZE + input_size + ZXC_BLOCK_FORMAT_OVERHEAD + ZXC_BLOCK_CHECKSUM_SIZE;
 }
 
 /**
  * @brief Returns the minimum dst_capacity required by zxc_decompress_block().
  *
  * The decoder uses speculative wild-copy writes on its fast path.
- * Sizing the destination to uncompressed_size + ZXC_PAD_SIZE*66 guarantees
+ * Sizing the destination to uncompressed_size + ZXC_DECOMPRESS_TAIL_PAD guarantees
  * the fast path is always reachable and that tail bounds checks never
  * spuriously reject the last literals of a valid block.
  *
  * Returns 0 if @p uncompressed_size exceeds ZXC_BLOCK_SIZE_MAX (the Block API
  * limit), or if the arithmetic would overflow.
  */
-uint64_t zxc_decompress_block_bound(const size_t uncompressed_size) {
+size_t zxc_decompress_block_bound(const size_t uncompressed_size) {
     if (UNLIKELY(uncompressed_size > ZXC_BLOCK_SIZE_MAX)) return 0;
-    return (uint64_t)uncompressed_size + ZXC_DECOMPRESS_TAIL_PAD;
+    return uncompressed_size + ZXC_DECOMPRESS_TAIL_PAD;
 }
 
 /**
- * @brief Estimates the total buffer bytes allocated inside a cctx for a block.
- *
- * Thin wrapper around @ref zxc_cctx_compute_workspace_size for @c mode == 1
- * (compress), with @c src_size clamped up to a valid block size via
- * @ref zxc_block_size_ceil.  The opaque wrapper struct allocated by
- * @ref zxc_create_cctx adds a fixed overhead (< 128 B) that is negligible
- * next to the per-chunk buffers and is intentionally omitted.
- *
- * For @p level >= 6 the figure includes the optimal-parser scratch
- * (@c opt_scratch, ~8.125 bytes per chunk_size byte) used by the optimal
- * parser and reused as transient package-merge scratch for the Huffman
- * code-length builder.
+ * @brief Compress workspace for [dict | block], plus the dictionary copy and
+ *        snapshot. The cctx wrapper struct (< 1 KB) is omitted.
  */
-uint64_t zxc_estimate_cctx_size(const size_t src_size, const int level) {
-    if (UNLIKELY(src_size == 0)) return 0;
-    const size_t chunk_size = zxc_block_size_ceil(src_size);
-    return (uint64_t)zxc_cctx_compute_workspace_size(chunk_size, 1, level, 0);
+size_t zxc_estimate_cctx_memory(const size_t src_size, const int level, const size_t dict_size) {
+    // Keeps the log2 within 32 bits and the total (~12 x block) within size_t.
+    const size_t max_block =
+        SIZE_MAX / 32 < ((size_t)1 << 30) ? SIZE_MAX / 32 + 1 : (size_t)1 << 31;
+    if (UNLIKELY(src_size == 0 || src_size > max_block || level < ZXC_LEVEL_FASTEST ||
+                 level > ZXC_LEVEL_ULTRA || dict_size > ZXC_DICT_SIZE_MAX))
+        return 0;
+#ifdef ZXC_NO_DICT
+    if (UNLIKELY(dict_size > 0)) return 0;
+#endif
+    const size_t block_size = zxc_block_size_ceil(src_size);
+    if (UNLIKELY(block_size > max_block - dict_size)) return 0;
+    const size_t chunk_size =
+        dict_size > 0 ? zxc_block_size_ceil(dict_size + block_size) : block_size;
+    const size_t workspace = zxc_cctx_compute_workspace_size(chunk_size, 1, level, dict_size);
+    const size_t extra = dict_size + zxc_dict_snap_size(dict_size);
+    if (UNLIKELY(workspace == 0 || workspace > SIZE_MAX - extra)) return 0;  // LCOV_EXCL_LINE
+    return workspace + extra;
+}
+
+size_t zxc_estimate_cctx_size(const size_t src_size, const int level) {
+    return zxc_estimate_cctx_memory(src_size, level, 0);
 }
 
 // ============================================================================
@@ -1145,6 +1170,8 @@ const char* zxc_error_name(const int code) {
             return "ZXC_ERROR_BAD_LEVEL";
         case ZXC_ERROR_DICT_UNSUPPORTED:
             return "ZXC_ERROR_DICT_UNSUPPORTED";
+        case ZXC_ERROR_BAD_PARAM:
+            return "ZXC_ERROR_BAD_PARAM";
         default:
             return "ZXC_UNKNOWN_ERROR";
     }
@@ -1184,3 +1211,7 @@ int zxc_default_level(void) { return ZXC_LEVEL_DEFAULT; }
  * Format: "MAJOR.MINOR.PATCH".
  */
 const char* zxc_version_string(void) { return ZXC_LIB_VERSION_STR; }
+
+unsigned zxc_version_number(void) { return ZXC_VERSION_NUMBER; }
+
+const char* zxc_version_codename(void) { return ZXC_VERSION_CODENAME; }

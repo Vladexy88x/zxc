@@ -19,6 +19,7 @@
 
 #include "../../include/zxc_buffer.h"
 #include "../../include/zxc_error.h"
+#include "recipe.h"
 /* Private header: zxc_hash8/zxc_hash16 to re-sign patched headers. */
 #include "zxc_internal.h"
 
@@ -40,12 +41,14 @@ typedef struct {
     int via_seekable; /* defect only visible to the seekable reader: the block's access must refuse
                        */
     int generated;    /* built by build_invalid(); the rest are static files */
+    int block_api;    /* block 0 alone must fail the same way through zxc_decompress_block */
 } invalid_expect_t;
 
 static const invalid_expect_t INVALID_EXPECT[] = {
     {"all_0xff_garbage", .expected = ZXC_ERROR_BAD_MAGIC},
     {"bad_block_checksum", ZXC_ERROR_BAD_CHECKSUM, .generated = 1},
     {"bad_block_size_field", ZXC_ERROR_BAD_BLOCK_SIZE, .generated = 1},
+    {"block_exceeds_block_size", ZXC_ERROR_BAD_BLOCK_SIZE, .generated = 1},
     {"bad_block_type", ZXC_ERROR_BAD_BLOCK_TYPE, .generated = 1},
     {"bad_checksum_algo", ZXC_ERROR_BAD_HEADER, .generated = 1},
     {"bad_enc_lit", ZXC_ERROR_CORRUPT_DATA, .generated = 1},
@@ -75,7 +78,7 @@ static const invalid_expect_t INVALID_EXPECT[] = {
     {"bad_footer_digest", ZXC_ERROR_BAD_CHECKSUM, .generated = 1},
     {"spl_forged_offset", ZXC_ERROR_BAD_OFFSET, .generated = 1},
     {"spl_output_overflow", ZXC_ERROR_OVERFLOW, .generated = 1},
-    {"varint_too_long", ZXC_ERROR_CORRUPT_DATA, .generated = 1},
+    {"varint_too_long", ZXC_ERROR_OVERFLOW, .generated = 1, .block_api = 1},
     {"dict_id_mismatch", ZXC_ERROR_DICT_MISMATCH, "dict_http.zxd", 0, .generated = 1},
 };
 #define INVALID_EXPECT_COUNT (sizeof INVALID_EXPECT / sizeof INVALID_EXPECT[0])
@@ -113,13 +116,12 @@ static size_t make_text(uint8_t** out) {
     return n;
 }
 
-/* Compress @p in with @p opts into a fresh buffer. Returns size, 0 on failure. */
-static size_t build_base(const uint8_t* in, size_t in_size, const zxc_compress_opts_t* opts,
-                         uint8_t** out) {
-    const size_t cap = (size_t)zxc_compress_bound(in_size) + 4096;
+/* Compress @p in with recipe @p r into a fresh buffer. Returns size, 0 on failure. */
+static size_t build_base(const uint8_t* in, size_t in_size, const recipe_t* r, uint8_t** out) {
+    const size_t cap = zxc_compress_bound(in_size) + 4096;
     uint8_t* buf = (uint8_t*)malloc(cap);
     if (!buf) return 0;
-    const int64_t n = zxc_compress(in, in_size, buf, cap, opts);
+    const int64_t n = recipe_compress(r, NULL, 0, NULL, in, in_size, buf, cap);
     if (n <= 0) {
         fprintf(stderr, "  compress failed: %s\n", zxc_error_name((int)n));
         free(buf);
@@ -162,10 +164,10 @@ static int spl_layout(const uint8_t* d, size_t n, spl_layout_t* L) {
     return 0;
 }
 
-/* The four well-formed archives every vector is patched from. Built once. */
+/* The five well-formed archives every vector is patched from. Built once. */
 typedef struct {
-    uint8_t *plain, *chk, *pak, *seek;
-    size_t n_plain, n_chk, n_pak, n_seek;
+    uint8_t *plain, *chk, *pak, *seek, *wide;
+    size_t n_plain, n_chk, n_pak, n_seek, n_wide;
     int state; /* 0 unbuilt, 1 ready, -1 failed (do not retry, do not leak) */
 } invalid_bases_t;
 
@@ -181,28 +183,38 @@ static int invalid_bases(invalid_bases_t* b) {
         return 0;
     }
 
-    /* Zero-initialised is the documented "safe defaults" form. */
-    zxc_compress_opts_t plain = {0};
+    /* One recipe, then one trait changed per base. */
+    recipe_t plain = {0};
     plain.level = 3;
     plain.block_size = 4096;
     plain.checksum_enabled = 0;
 
-    zxc_compress_opts_t chk = plain;
+    recipe_t chk = plain;
     chk.checksum_enabled = 1;
 
-    zxc_compress_opts_t pak = plain;
+    recipe_t pak = plain;
     pak.level = 1; /* levels 1-2 emit PAK blocks */
 
-    zxc_compress_opts_t seek = plain;
+    recipe_t seek = plain;
     seek.seekable = 1; /* appends the SEK block sek_forged_entry patches */
 
     b->n_plain = build_base(text, text_n, &plain, &b->plain);
     b->n_chk = build_base(text, text_n, &chk, &b->chk);
     b->n_pak = build_base(text, text_n, &pak, &b->pak);
     b->n_seek = build_base(text, text_n, &seek, &b->seek);
+
+    /* One 8 KB block holding three texts: past 4 KB, within the decoder's margin. */
+    recipe_t wide = plain;
+    wide.block_size = 8192;
+    uint8_t* const text3 = (uint8_t*)malloc(3 * text_n);
+    if (text3) {
+        for (size_t i = 0; i < 3; i++) memcpy(text3 + i * text_n, text, text_n);
+        b->n_wide = build_base(text3, 3 * text_n, &wide, &b->wide);
+        free(text3);
+    }
     free(text);
 
-    if (!b->n_plain || !b->n_chk || !b->n_pak || !b->n_seek) {
+    if (!b->n_plain || !b->n_chk || !b->n_pak || !b->n_seek || !b->n_wide) {
         invalid_bases_free(b);
         b->state = -1;
         return 0;
@@ -214,6 +226,14 @@ static int invalid_bases(invalid_bases_t* b) {
     if (b->plain[BLK0] != ZXC_BLOCK_SPL || b->chk[BLK0] != ZXC_BLOCK_SPL) {
         fprintf(stderr, "  block 0 is type %u/%u, expected SPL - vectors would test nothing\n",
                 b->plain[BLK0], b->chk[BLK0]);
+        invalid_bases_free(b);
+        b->state = -1;
+        return 0;
+    }
+    /* Past 4 KB compressed, block_exceeds_block_size would be refused on its
+     * payload size, with the same code, and stop testing the decoded size. */
+    if (zxc_le32(b->wide + BLK0 + 3) > 4096) {
+        fprintf(stderr, "  wide block 0 compresses past 4 KB - vector would test nothing\n");
         invalid_bases_free(b);
         b->state = -1;
         return 0;
@@ -242,6 +262,9 @@ static int build_invalid(invalid_bases_t* b, const char* name, uint8_t** out, si
                !strcmp(name, "sek_reserved_set") || !strcmp(name, "sek_flags_set")) {
         n = b->n_seek;
         src = b->seek;
+    } else if (!strcmp(name, "block_exceeds_block_size")) {
+        n = b->n_wide;
+        src = b->wide;
     }
 
     if (n < ZXC_FILE_HEADER_SIZE + ZXC_BLOCK_HEADER_SIZE + ZXC_FILE_FOOTER_MIN_SIZE) {
@@ -258,6 +281,9 @@ static int build_invalid(invalid_bases_t* b, const char* name, uint8_t** out, si
     /* --- File-header defects (checksum re-signed, except where it IS the defect) */
     if (!strcmp(name, "bad_block_size_field")) {
         d[5] = 31; /* block-size code outside [12,21] */
+        zxc_file_header_sign(d);
+    } else if (!strcmp(name, "block_exceeds_block_size")) {
+        d[5] = 12; /* 4 KB declared, the block decodes more */
         zxc_file_header_sign(d);
     } else if (!strcmp(name, "bad_checksum_algo")) {
         d[6] = (uint8_t)((d[6] & 0xF0U) | 0x0FU); /* checksum algorithm id != 0 */
@@ -466,6 +492,7 @@ static void invalid_bases_free(invalid_bases_t* b) {
     free(b->chk);
     free(b->pak);
     free(b->seek);
+    free(b->wide);
     memset(b, 0, sizeof *b);
 }
 

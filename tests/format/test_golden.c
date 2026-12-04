@@ -452,11 +452,12 @@ static int validate_roundtrip(const char* ctx, const golden_case_t* gc, const ui
         uint8_t* out = (uint8_t*)malloc(in_size);
         /* Dictionary cases must be decoded with their dictionary (and, for the
          * shared-table case, its Huffman table -- dict_id binds the pair). */
-        zxc_decompress_opts_t dopts = {0};
-        dopts.dict = gc->opts.dict;
-        dopts.dict_size = gc->opts.dict_size;
-        if (gc->use_dict_huf) dopts.dict_huf = gc_dict_huf_table();
-        int64_t r = zxc_decompress(buf, size, out, in_size, &dopts);
+        zxc_dctx* const dctx = zxc_create_dctx();
+        int64_t r = dctx ? zxc_dctx_set_dict(dctx, gc->opts.dict, gc->opts.dict_size,
+                                             gc->use_dict_huf ? gc_dict_huf_table() : NULL)
+                         : ZXC_ERROR_MEMORY;
+        if (r == ZXC_OK) r = zxc_decompress_dctx(dctx, buf, size, out, in_size);
+        zxc_free_dctx(dctx);
         if (r < 0) {
             fprintf(stderr, "    FAIL [%s]: decompress -> %s\n", ctx, zxc_error_name((int)r));
             ok = 0;
@@ -475,16 +476,15 @@ static int validate_roundtrip(const char* ctx, const golden_case_t* gc, const ui
 static int validate_recipe(const char* ctx, const golden_case_t* gc, const uint8_t* have,
                            size_t have_size, const uint8_t* input, size_t in_size) {
     g_checks++;
-    const size_t cap = (size_t)zxc_compress_bound(in_size) + 4096;
+    const size_t cap = zxc_compress_bound(in_size) + 4096;
     uint8_t* out = (uint8_t*)malloc(cap);
     if (!out) {
         fprintf(stderr, "    FAIL [%s]: out of memory\n", ctx);
         return 0;
     }
 
-    zxc_compress_opts_t opts = gc->opts;
-    if (gc->use_dict_huf) opts.dict_huf = gc_dict_huf_table();
-    const int64_t csize = zxc_compress(input, in_size, out, cap, &opts);
+    const int64_t csize = recipe_compress(&gc->opts, gc->use_dict_huf ? gc_dict_huf_table() : NULL,
+                                          input, in_size, out, cap);
 
     int ok = 0;
     if (csize <= 0) {
@@ -575,11 +575,21 @@ int main(int argc, char** argv) {
     }
 
     int failed = 0;
+    int skipped = 0;
     printf("=== Golden format conformance (%s) ===\n", dir);
 
     for (size_t i = 0; i < GOLDEN_CASE_COUNT; i++) {
         const golden_case_t* gc = &GOLDEN_CASES[i];
         const char* ctx = gc->name;
+
+#ifdef ZXC_NO_DICT
+        /* No dictionary support: the case cannot be replayed. */
+        if (gc->opts.dict && gc->opts.dict_size > 0) {
+            printf("  SKIP: %-14s (built without dictionary support)\n", gc->name);
+            skipped++;
+            continue;
+        }
+#endif
 
         char path[1024];
         snprintf(path, sizeof path, "%s/%s.zxc", dir, gc->name);
@@ -627,8 +637,8 @@ int main(int argc, char** argv) {
     }
 
     printf("\n=== Summary ===\n");
-    printf("Total: %zu  Passed: %zu  Failed: %d\n", (size_t)GOLDEN_CASE_COUNT,
-           GOLDEN_CASE_COUNT - (size_t)failed, failed);
+    printf("Total: %zu  Passed: %zu  Failed: %d  Skipped: %d\n", (size_t)GOLDEN_CASE_COUNT,
+           GOLDEN_CASE_COUNT - (size_t)failed - (size_t)skipped, failed, skipped);
     if (failed) {
         printf("GOLDEN CONFORMANCE FAILED.\n");
         return 1;

@@ -6,19 +6,20 @@ Reference test vectors for validating any ZXC decoder implementation.
 
 ```
 v9/                 Corpus for format version 9 (FORMAT_VERSION declares it)
-  valid/            17 *.zxc archives, *.expected outputs, *.zxd dictionaries
-  invalid/          34 *.zxc archives that must be rejected
+  valid/            18 *.zxc archives, *.expected outputs, *.zxd dictionaries
+  invalid/          35 *.zxc archives that must be rejected
   vectors.sha256    Byte-stability manifest
 valid_cases.h       Recipe for each valid vector; gen_valid.c rebuilds them
-invalid_cases.h     Recipe for the 28 generated invalid ones; gen_invalid.c likewise
+invalid_cases.h     Recipe for the 29 generated invalid ones; gen_invalid.c likewise
 ```
 
 Vectors are frozen **per format version** and never regenerated once that version ships.
+A decoder for version N must pass every corpus from `v9/` to `vN/` (`FORMAT.md` §10.3).
 
 ## Validating a decoder
 
 For each `valid/*.zxc`: decompress it and compare byte-for-byte against the
-matching `.expected`. Any mismatch is a decoder bug. The three `dict_*` vectors
+matching `.expected`. Any mismatch is a decoder bug. The four `dict_*` vectors
 need their dictionary supplied — the `.zxd` in the same directory whose
 `dict_id` matches the archive header.
 
@@ -57,7 +58,7 @@ echo "Passed: $pass  Failed: $fail"
 
 ## Coverage
 
-17 valid vectors, one per decoder-visible trait — a decoder never sees the
+18 valid vectors, one per decoder-visible trait — a decoder never sees the
 compression level, only the block type and the encodings it selects:
 
 | Vector               | What it alone covers                                    |
@@ -79,11 +80,12 @@ compression level, only the block type and the encodings it selects:
 | `dict_http`          | Dictionary **without** a shared Huffman table           |
 | `dict_no_checksum`   | Same input and dictionary, checksums off                |
 | `dict_seekable_l7`   | Dictionary **with** one (`enc_lit=3`), plus seek + checksum |
+| `dict_id_zero`       | Dictionary whose ID is 0: only the header flag requires it |
 
 All four literal encodings (`enc_lit` 0 to 3) and both token encodings
 (`enc_tok` 0 and 2) are exercised.
 
-34 invalid vectors, covering every row of the error table in `FORMAT.md` §11.1,
+35 invalid vectors, covering every row of the error table in `FORMAT.md` §11.1,
 each a well-formed archive with exactly one field corrupted (except the six
 malformed-preamble cases, which never reach version-dependent parsing).
 
@@ -121,5 +123,8 @@ cmake --build build --target zxc_valid_gen zxc_invalid_gen
 ```
 
 The `.expected` plaintexts and the `.zxd` dictionaries are inputs, never
-rewritten. After a format bump the corpus moves to a new `tests/conformance/v<N>/`:
-create it, generate into it, then write its `FORMAT_VERSION` and manifest.
+rewritten. After a format bump a new corpus goes in `tests/conformance/v<N>/`, beside
+the older ones, which stay (from `v9/` on). Create it and copy in the previous corpus's
+inputs: the `.expected` and `.zxd` files of `valid/`, and the `invalid/` vectors that
+`INVALID_EXPECT` does not mark `generated`. Then generate into it and write its
+`FORMAT_VERSION` and manifest.

@@ -13,10 +13,10 @@
  * dict bounce path):
  *
  *  Phase 0 -- Raw .zxd parser. Feed the untrusted bytes straight to
- *             zxc_dict_load() / zxc_dict_get_id(). Must never crash on garbage.
+ *             zxc_dict_load() / zxc_dict_read_id(). Must never crash on garbage.
  *             A dictionary that loads then round-trips a payload with its own
  *             table, so the tree built from untrusted code lengths is decoded.
- *  Phase 1 -- Train. Split the input into samples and call zxc_train_dict().
+ *  Phase 1 -- Train. Split the input into samples and call zxc_dict_train_content().
  *  Phase 2 -- Serialize roundtrip. Save the trained dict to .zxd, load it back,
  *             and verify content / dict_id agree across save/load/get_id/id.
  *             Also drives the DST_TOO_SMALL path and single-byte corruption.
@@ -50,27 +50,98 @@
 static void dict_huf_roundtrip(const void* dict, const size_t dict_size, const void* huf,
                                const uint8_t* src, size_t n) {
     static uint8_t comp[FUZZ_DICT_HUF_PAYLOAD * 2 + 1024];
-    static uint8_t out[FUZZ_DICT_HUF_PAYLOAD];
     if (n > FUZZ_DICT_HUF_PAYLOAD) n = FUZZ_DICT_HUF_PAYLOAD;
     if (n == 0 || zxc_compress_bound(n) > sizeof(comp)) return;
-    const zxc_compress_opts_t co = {
-        .level = 6, .dict = dict, .dict_size = dict_size, .dict_huf = huf};
-    const int64_t c = zxc_compress(src, n, comp, sizeof(comp), &co);
-    assert(c > 0);
-    const zxc_decompress_opts_t dop = {.dict = dict, .dict_size = dict_size, .dict_huf = huf};
-    const int64_t d = zxc_decompress(comp, (size_t)c, out, n, &dop);
-    assert(d == (int64_t)n && memcmp(out, src, n) == 0);
-    (void)c;
-    (void)d;
+    static zxc_cctx* cctx = NULL;
+    static zxc_dctx* dctx = NULL;
+    if (!cctx) cctx = zxc_create_cctx();
+    if (!dctx) dctx = zxc_create_dctx();
+    if (!cctx || !dctx) return;
+    const int ready = zxc_cctx_set_param(cctx, ZXC_C_LEVEL, 6) == ZXC_OK &&
+                      zxc_cctx_set_dict(cctx, dict, dict_size, huf) == ZXC_OK &&
+                      zxc_dctx_set_dict(dctx, dict, dict_size, huf) == ZXC_OK;
+    uint8_t* const out = ready ? (uint8_t*)malloc(n) : NULL;
+    if (out) {
+        const int64_t c = zxc_compress_cctx(cctx, src, n, comp, sizeof(comp));
+        assert(c > 0);
+        const int64_t d = zxc_decompress_dctx(dctx, comp, (size_t)c, out, n);
+        assert(d == (int64_t)n && memcmp(out, src, n) == 0);
+        (void)c;
+        (void)d;
+    }
+    free(out);
+}
+
+/* Configures a compression context for phase 3; ZXC_OK, or the setter's error. */
+static int configure_cctx(zxc_cctx* c, const int level, const int checksum, const void* dict,
+                          const size_t dict_size, const void* huf) {
+    int rc = zxc_cctx_set_param(c, ZXC_C_LEVEL, level);
+    if (rc == ZXC_OK) rc = zxc_cctx_set_param(c, ZXC_C_CHECKSUM, checksum);
+    if (rc == ZXC_OK) rc = zxc_cctx_set_dict(c, dict, dict_size, huf);
+    return rc;
+}
+
+/* Same for a decompression context. */
+static int configure_dctx(zxc_dctx* d, const int checksum, const void* dict, const size_t dict_size,
+                          const void* huf) {
+    int rc = zxc_dctx_set_param(d, ZXC_D_CHECKSUM, checksum);
+    if (rc == ZXC_OK) rc = zxc_dctx_set_dict(d, dict, dict_size, huf);
+    return rc;
+}
+
+/* Phase 3. */
+static void dict_roundtrip(const uint8_t* data, const size_t size, const int level,
+                           const int use_checksum, const void* dict, const size_t dict_size,
+                           const void* dict_huf, uint8_t* comp_buf, uint8_t* comp2_buf,
+                           const size_t bound, uint8_t* decomp_buf) {
+    /* Reference: a fresh context, used once. */
+    zxc_cctx* const fresh = zxc_create_cctx();
+    if (!fresh) return;
+    if (configure_cctx(fresh, level, use_checksum, dict, dict_size, dict_huf) != ZXC_OK) {
+        zxc_free_cctx(fresh);
+        return;
+    }
+    const int64_t csize = zxc_compress_cctx(fresh, data, size, comp_buf, bound);
+    zxc_free_cctx(fresh);
+    if (csize < 0) return;
+
+    /* The context reused across runs must produce the very same archive. */
+    static zxc_cctx* cctx = NULL;
+    if (!cctx) cctx = zxc_create_cctx();
+    if (cctx && configure_cctx(cctx, level, use_checksum, dict, dict_size, dict_huf) == ZXC_OK) {
+        const int64_t c2 = zxc_compress_cctx(cctx, data, size, comp2_buf, bound);
+        assert(c2 == csize);
+        assert(memcmp(comp_buf, comp2_buf, (size_t)csize) == 0);
+    }
+
+    /* Reference decode: a fresh context, used once. */
+    zxc_dctx* const fresh_d = zxc_create_dctx();
+    if (!fresh_d) return;
+    if (configure_dctx(fresh_d, use_checksum, dict, dict_size, dict_huf) != ZXC_OK) {
+        zxc_free_dctx(fresh_d);
+        return;
+    }
+    const int64_t dsize = zxc_decompress_dctx(fresh_d, comp_buf, (size_t)csize, decomp_buf, size);
+    zxc_free_dctx(fresh_d);
+
+    if (dsize >= 0) {
+        assert((size_t)dsize == size);
+        assert(memcmp(data, decomp_buf, size) == 0);
+    }
+
+    /* Same archive through the context reused across runs: must agree. */
+    static zxc_dctx* dctx = NULL;
+    if (!dctx) dctx = zxc_create_dctx();
+    if (dctx && configure_dctx(dctx, use_checksum, dict, dict_size, dict_huf) == ZXC_OK) {
+        const int64_t d2 = zxc_decompress_dctx(dctx, comp_buf, (size_t)csize, decomp_buf, size);
+        assert(d2 == dsize);
+        if (d2 >= 0) assert(memcmp(data, decomp_buf, size) == 0);
+    }
 }
 
 int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
     static uint8_t* dict_buf = NULL; /* trained dict content (<= ZXC_DICT_SIZE_MAX) */
     static uint8_t* zxd_buf = NULL;  /* serialized .zxd (header + content)          */
-    static void* comp_buf = NULL;
-    static size_t comp_cap = 0;
-    static void* decomp_buf = NULL;
-    static size_t decomp_cap = 0;
 
     if (size > FUZZ_DICT_MAX_INPUT) return 0;
 
@@ -89,11 +160,11 @@ int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
             assert(content_size > 0 && content_size <= ZXC_DICT_SIZE_MAX);
             /* A validated header round-trips through both ID accessors; the
              * stored id binds the (content, table) pair. */
-            assert(zxc_dict_get_id(data, size) == id);
-            assert(zxc_dict_id(content, content_size, huf) == id);
+            assert(zxc_dict_read_id(data, size) == id);
+            assert(zxc_dict_compute_id(content, content_size, huf) == id);
             dict_huf_roundtrip(content, content_size, huf, data, size);
         }
-        (void)zxc_dict_get_id(data, size);
+        (void)zxc_dict_read_id(data, size);
     }
 
     /* ------------------------------------------------------------------ */
@@ -133,14 +204,15 @@ int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
         if (!dict_buf) return 0;
     }
 
-    const int64_t dict_sz = zxc_train_dict(samples, sample_sizes, n_samples, dict_buf, dict_cap);
+    const int64_t dict_sz =
+        zxc_dict_train_content(samples, sample_sizes, n_samples, dict_buf, dict_cap);
     if (dict_sz <= 0) return 0; /* corpus too small / no patterns: nothing to serialize */
     assert((size_t)dict_sz <= dict_cap);
 
     /* The .zxd format requires the shared literal table; train it on the same
      * samples (it needs the trained content for the post-LZ literal stats). */
     uint8_t huf[ZXC_HUF_TABLE_SIZE];
-    if (zxc_train_dict_huf(samples, sample_sizes, n_samples, dict_buf, (size_t)dict_sz, huf) !=
+    if (zxc_dict_train_huf(samples, sample_sizes, n_samples, dict_buf, (size_t)dict_sz, huf) !=
         ZXC_OK)
         return 0;
 
@@ -168,7 +240,7 @@ int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
         assert(memcmp(lc, dict_buf, (size_t)dict_sz) == 0);
         assert(lh && memcmp(lh, huf, ZXC_HUF_TABLE_SIZE) == 0);
         /* The stored id binds the (content, table) pair, not the content alone. */
-        assert(zxc_dict_get_id(zxd_buf, (size_t)zxd_sz) == lid);
+        assert(zxc_dict_read_id(zxd_buf, (size_t)zxd_sz) == lid);
     }
 
     /* DST_TOO_SMALL: any capacity below the full file must be rejected. */
@@ -198,7 +270,7 @@ int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
         const int rc = zxc_dict_load(zxd_buf, (size_t)zxd_sz, &cc, &ccs, &ch, &cid);
         if (rc == ZXC_OK) {
             assert(ccs == (size_t)dict_sz);
-            assert(zxc_dict_id(cc, ccs, ch) == cid);
+            assert(zxc_dict_compute_id(cc, ccs, ch) == cid);
             if (pos < ZXC_DICT_HEADER_SIZE) assert(memcmp(cc, dict_buf, (size_t)dict_sz) == 0);
         }
         zxd_buf[pos] = saved;
@@ -208,72 +280,18 @@ int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
     /* Phase 3: real compress -> decompress roundtrip with the trained    */
     /* dict (also keeps the in-memory dict bounce path covered).          */
     /* ------------------------------------------------------------------ */
-    const uint64_t bound64 = zxc_compress_bound(size);
-    if (bound64 == 0 || bound64 > SIZE_MAX) return 0;
-    const size_t bound = (size_t)bound64;
-    if (bound > comp_cap) {
-        void* nb = realloc(comp_buf, bound);
-        if (!nb) return 0;
-        comp_buf = nb;
-        comp_cap = bound;
-    }
-
-    zxc_compress_opts_t copts = {
-        .level = level,
-        .checksum_enabled = use_checksum,
-        .dict = dict_buf,
-        .dict_size = (size_t)dict_sz,
-        .dict_huf = use_huf ? huf : NULL,
-    };
-    const int64_t csize = zxc_compress(data, size, comp_buf, bound, &copts);
-    if (csize < 0) return 0;
-
-    /* The reusable context must produce the very same archive. */
-    static zxc_cctx* cctx = NULL;
-    static void* comp2_buf = NULL;
-    static size_t comp2_cap = 0;
-    if (!cctx) cctx = zxc_create_cctx(NULL);
-    if (bound > comp2_cap) {
-        void* nb = realloc(comp2_buf, bound);
-        if (!nb) return 0;
-        comp2_buf = nb;
-        comp2_cap = bound;
-    }
-    if (cctx) {
-        const int64_t c2 = zxc_compress_cctx(cctx, data, size, comp2_buf, bound, &copts);
-        assert(c2 == csize);
-        assert(memcmp(comp_buf, comp2_buf, (size_t)csize) == 0);
-    }
-
-    if (size > decomp_cap) {
-        void* nb = realloc(decomp_buf, size);
-        if (!nb) return 0;
-        decomp_buf = nb;
-        decomp_cap = size;
-    }
-
-    zxc_decompress_opts_t dopts = {
-        .checksum_enabled = use_checksum,
-        .dict = dict_buf,
-        .dict_size = (size_t)dict_sz,
-        .dict_huf = use_huf ? huf : NULL,
-    };
-    const int64_t dsize = zxc_decompress(comp_buf, (size_t)csize, decomp_buf, size, &dopts);
-
-    if (dsize >= 0) {
-        assert((size_t)dsize == size);
-        assert(memcmp(data, decomp_buf, size) == 0);
-    }
-
-    /* Same archive through a reusable context: must agree with the one-shot path. */
-    static zxc_dctx* dctx = NULL;
-    if (!dctx) dctx = zxc_create_dctx();
-    if (dctx) {
-        const int64_t d2 =
-            zxc_decompress_dctx(dctx, comp_buf, (size_t)csize, decomp_buf, size, &dopts);
-        assert(d2 == dsize);
-        if (d2 >= 0) assert(memcmp(data, decomp_buf, size) == 0);
-    }
+    const size_t bound = zxc_compress_bound(size);
+    if (bound == 0) return 0;
+    /* Exact sizes: ASan sees overruns. */
+    uint8_t* const comp_buf = (uint8_t*)malloc(bound);
+    uint8_t* const comp2_buf = (uint8_t*)malloc(bound);
+    uint8_t* const decomp_buf = (uint8_t*)malloc(size);
+    if (comp_buf && comp2_buf && decomp_buf)
+        dict_roundtrip(data, size, level, use_checksum, dict_buf, (size_t)dict_sz,
+                       use_huf ? huf : NULL, comp_buf, comp2_buf, bound, decomp_buf);
+    free(comp_buf);
+    free(comp2_buf);
+    free(decomp_buf);
 
     return 0;
 }

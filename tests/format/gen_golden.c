@@ -26,7 +26,6 @@
 
 #include <stdio.h>
 #include <stdlib.h>
-#include <string.h>
 
 #include "../../include/zxc_buffer.h"
 #include "../../include/zxc_error.h"
@@ -49,7 +48,7 @@ int main(int argc, char** argv) {
         uint8_t* input = NULL;
         size_t in_size = gc->make_input(&input);
 
-        size_t cap = (size_t)zxc_compress_bound(in_size) + 4096;
+        size_t cap = zxc_compress_bound(in_size) + 4096;
         uint8_t* out = (uint8_t*)malloc(cap);
         if (!out) {
             fprintf(stderr, "  OOM for %s\n", gc->name);
@@ -58,9 +57,8 @@ int main(int argc, char** argv) {
             continue;
         }
 
-        zxc_compress_opts_t opts = gc->opts;
-        if (gc->use_dict_huf) opts.dict_huf = gc_dict_huf_table();
-        int64_t csize = zxc_compress(input, in_size, out, cap, &opts);
+        int64_t csize = recipe_compress(&gc->opts, gc->use_dict_huf ? gc_dict_huf_table() : NULL,
+                                        input, in_size, out, cap);
         if (csize <= 0) {
             fprintf(stderr, "  FAIL: compress(%s) -> %s\n", gc->name, zxc_error_name((int)csize));
             failures++;

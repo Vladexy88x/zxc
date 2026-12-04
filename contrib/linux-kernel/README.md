@@ -124,7 +124,7 @@ Workspace sizes; levels 6-7 add the optimal-parser scratch:
 
 ## Exactly-sized destinations
 
-`zxc_decompress_block()` wants `ZXC_DECOMPRESS_TAIL_PAD` (2112 bytes) of slack
+`zxc_decompress_block()` wants `ZXC_DECOMPRESS_TAIL_PAD` (2084 bytes) of slack
 past the output for its wild copies, which a page-sized buffer does not have.
 `zxc_decompress_block_safe()` takes a destination sized to the exact output.
 
@@ -144,8 +144,8 @@ What it maps, and why:
 - `ZXC_POPCOUNT32` / `ZXC_POPCOUNT64`: `hweight32` / `hweight64`. Without
   FP/SIMD registers the popcount builtins are libgcc calls the kernel does not
   export.
-- `CHAR_BIT`, `UINT16_MAX`, `UINT32_MAX`, `UINT64_MAX`: the kernel spells them
-  `U*_MAX`.
+- `CHAR_BIT`, `UINT8_MAX`, `UINT16_MAX`, `UINT32_MAX`, `UINT64_MAX`: the kernel
+  spells them `U*_MAX`.
 - `static_assert`: from `<linux/build_bug.h>`, which only defines it from 5.1;
   older kernels get `_Static_assert`. A replacement header must provide it, as
   `src/lib/zxc_internal.h` checks its constants with it.
@@ -157,5 +157,7 @@ The stock `posix_memalign` / `_aligned_malloc` helpers are `static inline` in
 
 ## Licensing
 
-BSD-3-Clause. A module calling `EXPORT_SYMBOL_GPL` symbols declares
-`MODULE_LICENSE("Dual BSD/GPL")`; BSD-3 is GPL-compatible.
+BSD-3-Clause, per the SPDX tags; the kernel accepts it on its own
+(`LICENSES/preferred/`). `MODULE_LICENSE("Dual BSD/GPL")` is the
+loader's string for a BSD module, not a license statement
+(`Documentation/process/license-rules.rst`).

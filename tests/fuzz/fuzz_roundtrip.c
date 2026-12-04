@@ -16,9 +16,9 @@
  * mismatches rather than malformed-frame handling.
  *
  * Strategy: derive the compression level from the first byte so libFuzzer
- * explores every level, compress the fuzzed bytes, then decompress into an
- * exact-size buffer and assert a bit-exact roundtrip. Buffers are reused
- * across iterations to keep allocator pressure low.
+ * explores every level and the block size from the third, compress the fuzzed
+ * bytes, then decompress into an exact-size buffer and assert a bit-exact
+ * roundtrip.
  */
 
 #include <assert.h>
@@ -28,47 +28,53 @@
 #include <string.h>
 
 #include "../../include/zxc_buffer.h"
+#include "../../include/zxc_error.h"
 
-#define FUZZ_ROUNDTRIP_MAX_INPUT (4 << 20) /* 4 MiB */
+// Bigger inputs grow the OSS-Fuzz corpus past what its pruning finishes.
+#define FUZZ_ROUNDTRIP_MAX_INPUT (256 << 10) /* 256 KiB */
+
+static const size_t kBlockSizes[] = {0, 4096, 16384, 65536}; /* 0: default */
 
 int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
-    static void* comp_buf = NULL;
-    static size_t comp_cap = 0;
-    static void* decomp_buf = NULL;
-    static size_t decomp_cap = 0;
-
     if (size > FUZZ_ROUNDTRIP_MAX_INPUT) return 0;
 
-    const uint64_t bound64 = zxc_compress_bound(size);
-    if (bound64 == 0 || bound64 > SIZE_MAX) return 0;
-    const size_t bound = (size_t)bound64;
-    if (bound > comp_cap) {
-        void* new_buf = realloc(comp_buf, bound);
-        if (!new_buf) return 0;
-        comp_buf = new_buf;
-        comp_cap = bound;
-    }
+    const size_t bound = zxc_compress_bound(size);
+    if (bound == 0) return 0;
+    uint8_t* const comp_buf = (uint8_t*)malloc(bound);
+    if (!comp_buf) return 0;
 
     const int level = size > 0 ? (data[0] % (unsigned)zxc_max_level()) + 1 : 1;
-    zxc_compress_opts_t copts = {.level = level};
-    const int64_t csize = zxc_compress(data, size, comp_buf, bound, &copts);
-    if (csize < 0) return 0;
-
-    if (size == 0) return 0;
-
-    if (size > decomp_cap) {
-        void* new_buf = realloc(decomp_buf, size);
-        if (!new_buf) return 0;
-        decomp_buf = new_buf;
-        decomp_cap = size;
+    // Bit 6 of data[0] turns the decode-speed split on, data[1] sizes its budget.
+    const int budget =
+        size > 1 && ((data[0] >> 6) & 1) ? 1 + data[1] % ZXC_FAVOR_DECODE_SPEED_MAX : 0;
+    const size_t block_size = size > 2 ? kBlockSizes[data[2] & 3] : 0;
+    int64_t csize = ZXC_ERROR_MEMORY;
+    if (budget || block_size) {
+        zxc_cctx* const cctx = zxc_create_cctx();
+        if (cctx)
+            csize = zxc_cctx_set_param(cctx, ZXC_C_LEVEL, level) == ZXC_OK &&
+                            (!budget || zxc_cctx_set_param(cctx, ZXC_C_FAVOR_DECODE_SPEED,
+                                                           budget) == ZXC_OK) &&
+                            (!block_size || zxc_cctx_set_param(cctx, ZXC_C_BLOCK_SIZE,
+                                                               (int64_t)block_size) == ZXC_OK)
+                        ? zxc_compress_cctx(cctx, data, size, comp_buf, bound)
+                        : ZXC_ERROR_BAD_PARAM;
+        zxc_free_cctx(cctx);
+    } else {
+        csize = zxc_compress(data, size, comp_buf, bound, level);
     }
+    if (csize < 0 && csize != ZXC_ERROR_MEMORY) abort();
 
-    const int64_t dsize = zxc_decompress(comp_buf, (size_t)csize, decomp_buf, size, NULL);
+    uint8_t* const decomp_buf = csize >= 0 && size > 0 ? (uint8_t*)malloc(size) : NULL;
+    if (decomp_buf) {
+        const int64_t dsize = zxc_decompress(comp_buf, (size_t)csize, decomp_buf, size);
 
-    if (dsize >= 0) {
+        if (dsize < 0) abort();
         assert((size_t)dsize == size);
         assert(memcmp(data, decomp_buf, size) == 0);
     }
 
+    free(decomp_buf);
+    free(comp_buf);
     return 0;
 }

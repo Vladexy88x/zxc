@@ -4,7 +4,7 @@
 # Copyright (c) Bertrand Lebonnois and contributors.
 
 project('zxc', 'c',
-  version : '0.15.0',
+  version : '1.0.0',
   license : 'BSD-3-Clause',
   default_options : ['c_std=c17', 'buildtype=release', 'warning_level=2',
                      'pkgconfig.relocatable=true'],
@@ -52,7 +52,10 @@ if not meson.is_subproject() and not msvc_syntax and cc.sizeof('void*') == 8 and
 endif
 
 # Keep in sync with ZXC_SOVERSION in CMakeLists.txt (bumps only on an ABI break).
-zxc_soversion = '5'
+zxc_soversion = '6'
+# As in CMakeLists.txt, the file name starts with the soname number: libzxc.so.6.0.0.
+zxc_version_parts = meson.project_version().split('.')
+zxc_lib_version = '@0@.@1@.@2@'.format(zxc_soversion, zxc_version_parts[1], zxc_version_parts[2])
 
 # =============================================================================
 # Windows DLL export control
@@ -119,26 +122,49 @@ variant_sources = ['src/lib/zxc_compress.c',
                    'src/lib/zxc_decompress.c',
                    'src/lib/zxc_huffman.c']
 
-variant_sets = [['_default', []]]
+variant_sets = [['_default', [], variant_sources]]
+
+# SIMD variant sources (src/lib/zxc_build.h); AVX-512 with 'all' only.
+build_simd_variants = get_option('build_simd_variants')
+if build_simd_variants == 'all'
+  simd_sources = variant_sources
+elif build_simd_variants == 'decoder'
+  simd_sources = ['src/lib/zxc_decompress.c', 'src/lib/zxc_huffman.c']
+else
+  simd_sources = ['src/lib/zxc_huffman.c']
+endif
+with_avx512 = build_simd_variants == 'all'
+
+# Project-wide: library, variant objects and tests must agree.
+if build_simd_variants != 'all'
+  add_project_arguments('-DZXC_BUILD_SIMD_VARIANTS_' + build_simd_variants.to_upper(), language : 'c')
+endif
+if not get_option('dict')
+  add_project_arguments('-DZXC_NO_DICT', language : 'c')
+endif
 
 if host_cpu == 'x86_64'
   # No _sse2 variant (SSE2 = x86-64 baseline, already active in _default).
   if is_cl
-    variant_sets += [['_avx2',   ['/arch:AVX2', '/D__BMI__', '/D__BMI2__', '/D__LZCNT__']]]
-    variant_sets += [['_avx512', ['/arch:AVX512', '/D__BMI__', '/D__BMI2__', '/D__LZCNT__']]]
+    variant_sets += [['_avx2',   ['/arch:AVX2', '/D__BMI__', '/D__BMI2__', '/D__LZCNT__'], simd_sources]]
+    if with_avx512
+      variant_sets += [['_avx512', ['/arch:AVX512', '/D__BMI__', '/D__BMI2__', '/D__LZCNT__', '/D__AVX512VBMI__', '/D__AVX512VBMI2__'], simd_sources]]
+    endif
   else
-    variant_sets += [['_avx2',   ['-mavx2', '-mbmi', '-mbmi2', '-mlzcnt']]]
-    variant_sets += [['_avx512', ['-mavx512f', '-mavx512bw', '-mavx512vbmi', '-mavx512vbmi2', '-mbmi', '-mbmi2', '-mlzcnt']]]
+    variant_sets += [['_avx2',   ['-mavx2', '-mbmi', '-mbmi2', '-mlzcnt'], simd_sources]]
+    if with_avx512
+      variant_sets += [['_avx512', ['-mavx512f', '-mavx512bw', '-mavx512vl', '-mavx512vbmi', '-mavx512vbmi2', '-mbmi', '-mbmi2', '-mlzcnt'], simd_sources]]
+    endif
   endif
 elif host_cpu == 'arm'
   # 32-bit ARM only: NEON is optional there (runtime getauxval dispatch).
   # AArch64 needs no extra variant: NEON is baseline and lives in _default.
-  variant_sets += [['_neon32', ['-march=armv7-a', '-mfpu=neon']]]
+  variant_sets += [['_neon32', ['-march=armv7-a', '-mfpu=neon'], simd_sources]]
 endif
 
 variant_objects = []
 foreach info : variant_sets
-  foreach src : variant_sources
+  foreach src : info[2]
     obj = static_library(
       'zxc' + info[0] + '_' + src.underscorify(),
       src,
@@ -146,6 +172,7 @@ foreach info : variant_sets
       c_args : info[1] + msvc_wd_args + lib_warning_args + ['-DZXC_FUNCTION_SUFFIX=' + info[0]] + lib_export_args,
       include_directories : libzxc_includes,
       pic : true,
+      gnu_symbol_visibility : 'hidden',
     )
     variant_objects += obj.extract_all_objects(recursive : false)
   endforeach
@@ -177,7 +204,7 @@ libzxc = library('zxc',
   include_directories : libzxc_includes,
   dependencies : [thread_dep],
   install : true,
-  version : meson.project_version(),
+  version : zxc_lib_version,
   soversion : zxc_soversion,
 )
 
@@ -242,6 +269,9 @@ if not meson.is_subproject() and get_option('build_cli')
 
   executable('zxc',
     'src/cli/main.c',
+    'src/cli/fileio.c',
+    'src/cli/list.c',
+    'src/cli/log.c',
     override_options : msvc_w4,
     c_args : cli_c_args,
     link_args : cli_link_args,

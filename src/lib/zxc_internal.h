@@ -39,6 +39,7 @@
 #include "../../include/zxc_error.h"
 #include "../../include/zxc_seekable.h"
 #include "rapidhash.h"
+#include "zxc_build.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -92,13 +93,13 @@ extern "C" {
  * emulated with pure SSE2 instruction sequences or fall back to scalar code.
  *
  * Define @c ZXC_DISABLE_SIMD to gate all hand-written SIMD paths (intrinsics,
- * inline assembly).  Compiler auto-vectorisation is unaffected.
+ * inline assembly), as wasm, the kernel module and scalar fuzzers do.
+ * Compiler auto-vectorisation is unaffected.
  * @{
  */
 #ifndef ZXC_DISABLE_SIMD
 #if defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86)
 #include <immintrin.h>
-#include <nmmintrin.h>
 #if defined(__AVX512F__) && defined(__AVX512BW__)
 #ifndef ZXC_USE_AVX512
 #define ZXC_USE_AVX512
@@ -116,9 +117,6 @@ extern "C" {
 #endif
 #elif (defined(__ARM_NEON) || defined(__ARM_NEON__) || defined(_M_ARM64) || \
        defined(ZXC_USE_NEON32) || defined(ZXC_USE_NEON64))
-#if !defined(_MSC_VER)
-#include <arm_acle.h>
-#endif
 #include <arm_neon.h>
 #if defined(__aarch64__) || defined(_M_ARM64)
 #ifndef ZXC_USE_NEON64
@@ -256,6 +254,19 @@ extern "C" {
  */
 #define ZXC_ALIGN(x) _Alignas(x)
 #endif
+
+/** @def ZXC_MSAN_UNPOISON
+ * @brief Marks @p n bytes at @p p initialised under MemorySanitizer; no-op elsewhere.
+ */
+#if defined(__has_feature)
+#if __has_feature(memory_sanitizer)
+#include <sanitizer/msan_interface.h>
+#define ZXC_MSAN_UNPOISON(p, n) __msan_unpoison((p), (n))
+#endif
+#endif
+#ifndef ZXC_MSAN_UNPOISON
+#define ZXC_MSAN_UNPOISON(p, n) ((void)0)
+#endif
 /** @} */ /* end of Compiler Abstractions */
 
 // Heap allocator and cache-line-aligned allocator macros are now defined
@@ -323,8 +334,8 @@ static inline int zxc_magic_prefix_ok(const uint8_t* p, const size_t n) {
         if (p[i] != magic[i]) return 0;
     return 1;
 }
-/** @brief Current on-disk file format version. The decoder accepts only this
- *  version; Older versions are rejected with ZXC_ERROR_BAD_VERSION. */
+/** @brief Current on-disk file format version. A decoder for version N reads 9 to N
+ *  (FORMAT.md Sec 10.3); others get ZXC_ERROR_BAD_VERSION. */
 #define ZXC_FILE_FORMAT_VERSION 9
 
 /** @brief Safety padding appended to buffers to tolerate overruns. */
@@ -352,9 +363,19 @@ static inline int zxc_magic_prefix_ok(const uint8_t* p, const size_t n) {
  * guarantees the fast path is reachable and that tail bounds checks
  * never spuriously reject the last literals of a valid block.
  *
+ * Sized by the PAK 4x loop, whose entry check runs once per batch: four
+ * sequences of inline (pre-varint) output, plus the wild-copy overshoot.
+ * Memory safety rests on this bound (static_assert below); SPL needs less.
+ *
  * @see zxc_decompress_block_bound()
  */
-#define ZXC_DECOMPRESS_TAIL_PAD (ZXC_PAD_SIZE * 66)
+#define ZXC_DECOMPRESS_TAIL_PAD (4 * ZXC_PAK_MAX_INLINE_OUT_PER_SEQ + ZXC_PAD_SIZE) /* 2084 */
+/**
+ * @brief Output per multi-threaded decode job: smaller blocks travel several to
+ *        a job, paying the thread handoff once. Used by the FILE* engine
+ *        (regular files only) and the seekable range reader.
+ */
+#define ZXC_MT_BATCH_BYTES ((size_t)256 * 1024)
 /** @brief Assumed CPU cache line size for alignment. */
 #define ZXC_CACHE_LINE_SIZE 64
 /** @brief Bitmask for cache-line alignment checks. */
@@ -572,6 +593,8 @@ static_assert(ZXC_SEQ_LL_BITS + ZXC_SEQ_ML_BITS + ZXC_SEQ_OFF_BITS == 32,
  * the encoder refuses to emit values above this bound. Together they bound the
  * varint surface to exactly the format-defined block size limit. */
 #define ZXC_MAX_VARINT_VALUE ((uint32_t)(ZXC_BLOCK_SIZE_MAX - 1U))
+/** @brief A truncated or out-of-spec varint: a length no output holds. */
+#define ZXC_VARINT_INVALID (2U * ZXC_BLOCK_SIZE_MAX)
 /** @name Varint reach: the first value each encoded length cannot hold (7, 14, 21 bits).
  *  @{ */
 #define ZXC_VARINT_1B_LIMIT (1U << 7)
@@ -601,11 +624,12 @@ static_assert(ZXC_LZ_WINDOW_SIZE <= (1U << ZXC_SEQ_OFF_BITS),
  *
  * @param[in,out] ptr Pointer to a pointer to the current position in the stream.
  * @param[in] end Pointer to the end of the readable stream (for bounds checking).
- * @return The decoded 32-bit integer, or 0 if reading would overflow bounds (safe default).
+ * @return The decoded 32-bit integer, or @ref ZXC_VARINT_INVALID if the encoding is
+ *         truncated or out of spec.
  */
 static ZXC_ALWAYS_INLINE uint32_t zxc_read_varint(const uint8_t** ptr, const uint8_t* end) {
     const uint8_t* p = *ptr;
-    if (UNLIKELY(p >= end)) return 0;
+    if (UNLIKELY(p >= end)) return ZXC_VARINT_INVALID;
 
     const uint32_t b0 = p[0];
 
@@ -619,7 +643,7 @@ static ZXC_ALWAYS_INLINE uint32_t zxc_read_varint(const uint8_t** ptr, const uin
     if (LIKELY(b0 < 0xC0)) {
         if (UNLIKELY(p + 1 >= end)) {
             *ptr = end;
-            return 0;
+            return ZXC_VARINT_INVALID;
         }
         *ptr = p + 2;
         return (b0 & 0x3F) | ((uint32_t)p[1] << 6);
@@ -631,7 +655,7 @@ static ZXC_ALWAYS_INLINE uint32_t zxc_read_varint(const uint8_t** ptr, const uin
     if (LIKELY(b0 < 0xE0)) {
         if (UNLIKELY(p + 2 >= end)) {
             *ptr = end;
-            return 0;
+            return ZXC_VARINT_INVALID;
         }
         *ptr = p + 3;
         return (b0 & 0x1F) | ((uint32_t)p[1] << 5) | ((uint32_t)p[2] << 13);
@@ -639,7 +663,7 @@ static ZXC_ALWAYS_INLINE uint32_t zxc_read_varint(const uint8_t** ptr, const uin
 
     // extra encoding: out-of-spec for the current format, reject.
     *ptr = end;
-    return 0;
+    return ZXC_VARINT_INVALID;
 }
 
 /** @brief Maximum decoded output of one sequence with inline ll/ml, used by the
@@ -657,6 +681,43 @@ static ZXC_ALWAYS_INLINE uint32_t zxc_read_varint(const uint8_t** ptr, const uin
  * 32-byte store covers it. The escape path always yields more, so comparing
  * against this recovers "was the ml nibble inline". */
 #define ZXC_SPL_MAX_INLINE_ML (ZXC_SPL_INLINE_ML_CODE + ZXC_LZ_MIN_MATCH_LEN) /* 19 */
+/** @name Per-block match splitting (zxc_spl_match_split_block)
+ *
+ *  Escaped matches go out as inline pieces at the same offset, so the decoder
+ *  skips their ML escape: by default up to the level's split_max where the
+ *  escape looks mispredicted (levels 3-5), and with favor_decode_speed also
+ *  every escape up to ZXC_SPL_MATCH_SPLIT_MAX within a growth budget.
+ *  @{ */
+/** @brief Longest escape history a context keys on; small blocks shorten it
+ *         (down to 2 bits) towards 16 samples per context. Sizes the histograms. */
+#define ZXC_SPL_MATCH_SPLIT_CTX_BITS 8
+/** @brief Mispredict rate, in percent of a block's escapes, from which the
+ *         default policy splits the block. */
+#define ZXC_SPL_MATCH_SPLIT_MIN_MISPREDICT_PCT 80
+/** @brief zxc_spl_match_split_analyze's escape histograms: four rotating lanes of
+ *         [escape][context] counts, carved from the compression workspace. */
+typedef uint32_t zxc_spl_match_split_hist_t[4][2][1U << ZXC_SPL_MATCH_SPLIT_CTX_BITS];
+static_assert(ZXC_SPL_MATCH_SPLIT_CTX_BITS <= CHAR_BIT,
+              "a context is recorded in one byte of buf_split");
+/** @brief Longest match favor_decode_speed splits, as a length code: 128 bytes.
+ *
+ * Knee on silesia (M3, 2026-10-17): 0.3 percent of the sequences stay
+ * escaped; a higher cap only adds sequences, the escapes left being long and
+ * predictable. */
+#define ZXC_SPL_MATCH_SPLIT_MAX (128U - ZXC_LZ_MIN_MATCH_LEN) /* 123 */
+static_assert(ZXC_SPL_MATCH_SPLIT_MAX < (1U << ZXC_SPL_MATCH_SPLIT_CTX_BITS),
+              "the budget's histogram is one lane of zxc_spl_match_split_hist_t");
+/** @brief Shortest offset favor_decode_speed splits at. Below it the decoder copies
+ *         a match with one overlap run, but each piece with a dependent shuffle:
+ *         splitting made decode slower (-12 to -14 percent on short periods). */
+#define ZXC_SPL_MATCH_SPLIT_MIN_OFFSET ZXC_PAD_SIZE
+/*
+ * The budget is ZXC_C_FAVOR_DECODE_SPEED's value, 0 = off, else 1 to
+ * ZXC_FAVOR_DECODE_SPEED_MAX (the setter bounds it): an unbounded split inflates
+ * blocks that compress well (JSON records: +45 percent at 128 bytes), so each
+ * block may grow by this share of its size before entropy coding.
+ */
+/** @} */
 #define ZXC_PAK_MAX_INLINE_OUT_PER_SEQ \
     ((ZXC_SEQ_LL_MASK - 1U) + (ZXC_SEQ_ML_MASK - 1U) + ZXC_LZ_MIN_MATCH_LEN) /* 513 */
 /** @brief Base bias added to encoded offsets (stored = actual - bias). */
@@ -666,8 +727,12 @@ static ZXC_ALWAYS_INLINE uint32_t zxc_read_varint(const uint8_t** ptr, const uin
 static_assert(ZXC_SPL_MAX_INLINE_ML <= ZXC_PAD_SIZE, "an inline SPL match is one 32-byte store");
 static_assert(ZXC_LZ_WINDOW_SIZE - ZXC_LZ_OFFSET_BIAS <= ZXC_SEQ_OFF_MASK,
               "a biased offset must fit the 16-bit wire field");
-static_assert(4 * ZXC_PAK_MAX_INLINE_OUT_PER_SEQ + ZXC_PAD_SIZE <= ZXC_DECOMPRESS_TAIL_PAD,
-              "ZXC_DECOMPRESS_TAIL_PAD must hold a 4x PAK batch and its wild-copy overshoot");
+static_assert(ZXC_DECOMPRESS_TAIL_PAD == 2084,
+              "ZXC_DECOMPRESS_TAIL_PAD feeds the public bounds: change it on purpose only");
+static_assert(4 * ZXC_SPL_MAX_INLINE_OUT_PER_SEQ + ZXC_PAD_SIZE + 4 <= ZXC_DECOMPRESS_TAIL_PAD,
+              "ZXC_DECOMPRESS_TAIL_PAD must also hold the SPL 4x loop margin");
+static_assert(ZXC_VARINT_INVALID > ZXC_BLOCK_SIZE_MAX + ZXC_DECOMPRESS_TAIL_PAD,
+              "an invalid varint must exceed every output capacity");
 static_assert(ZXC_DICT_SIZE_MAX <= ZXC_LZ_MAX_DIST, "a dictionary must stay within offset reach");
 
 /** @brief Match distance floor the encoder holds to at levels 1 to 5, sized to
@@ -934,17 +999,37 @@ static inline int zxc_ss_prem_huf_q8(const int level) {
 #define ZXC_HUF_MIN_LITERALS 139
 /** @} */
 
-/** @brief Clamps a resolved compression level to 1..7.
- *
- *         Never rejected, at every compress entry point and so in every
- *         binding: 99 behaves as ULTRA, -5 as FASTEST. Level 0 resolves to
- *         the caller's default first. */
-static inline int zxc_level_clamp(const int level) {
-    if (level < ZXC_LEVEL_FASTEST) return ZXC_LEVEL_FASTEST;
-    return (level > ZXC_LEVEL_ULTRA) ? ZXC_LEVEL_ULTRA : level;
-}
+/**
+ * @brief Compression parameters of a @ref zxc_cctx, the private form of what
+ *        zxc_cctx_set_param() / zxc_cctx_set_dict() / zxc_cctx_set_progress()
+ *        configure. Zero means the default for level and block_size.
+ */
+typedef struct {
+    int n_threads;
+    int level;
+    size_t block_size;
+    int checksum_enabled;
+    int seekable;
+    int favor_decode_speed; /* growth budget in percent, 0 = off */
+    const void* dict;
+    size_t dict_size;
+    const void* dict_huf;
+    zxc_progress_callback_t progress_cb;
+    void* user_data;
+} zxc_cparams_t;
 
-/** @brief Dictionary length from a (possibly NULL) options struct.
+/** @brief Decompression parameters of a @ref zxc_dctx; see @ref zxc_cparams_t. */
+typedef struct {
+    int n_threads;
+    int checksum_enabled;
+    const void* dict;
+    size_t dict_size;
+    const void* dict_huf;
+    zxc_progress_callback_t progress_cb;
+    void* user_data;
+} zxc_dparams_t;
+
+/** @brief Dictionary length from a (possibly NULL) parameter struct.
  *
  *  Gated on @c dict itself: no dictionary pointer means no dictionary, whatever
  *  the sibling fields hold. Macros rather than functions because the compression
@@ -953,31 +1038,10 @@ static inline int zxc_level_clamp(const int level) {
 /** @brief Shared literal Huffman table, gated on @c dict the same way. */
 #define ZXC_OPTS_DICT_HUF(o) \
     (((o) && (o)->dict && (o)->dict_size > 0) ? (const uint8_t*)(o)->dict_huf : NULL)
-/** @brief Compression level, 0 meaning the default, clamped to 1..7. */
-#define ZXC_OPTS_LEVEL(o, dflt) zxc_level_clamp(((o) && (o)->level != 0) ? (o)->level : (dflt))
+/** @brief Compression level, 0 meaning the default. */
+#define ZXC_OPTS_LEVEL(o, dflt) (((o) && (o)->level != 0) ? (o)->level : (dflt))
 /** @brief Block size, 0 meaning the default. */
 #define ZXC_OPTS_BLOCK_SIZE(o, dflt) (((o) && (o)->block_size > 0) ? (o)->block_size : (dflt))
-/** @name Per-block match splitting (zxc_spl_match_split_block), a level-table policy
- *
- *  Escaped matches up to split_max (a length code; 14 is the inline reach) go
- *  out as inline pieces at the same offset, so the decoder skips its ML escape.
- *  Two gates: the block's escape branch must look mispredicted, then only the
- *  escapes of mispredicted contexts split; a predictable one would only add
- *  sequences. A split_max at or below the inline reach (levels 1, 2, 6, 7 in
- *  the level table) turns the pass off.
- *  @{ */
-/** @brief Longest escape history a context keys on; small blocks shorten it
- *         (down to 2 bits) towards 16 samples per context. Sizes the histograms. */
-#define ZXC_SPL_MATCH_SPLIT_CTX_BITS 8
-/** @brief Mispredict rate, in percent of a block's escapes, from which the
- *         block is split. */
-#define ZXC_SPL_MATCH_SPLIT_MIN_MISPREDICT_PCT 80
-/** @brief zxc_spl_match_split_analyze's escape histograms: four rotating lanes of
- *         [escape][context] counts, carved from the compression workspace. */
-typedef uint32_t zxc_spl_match_split_hist_t[4][2][1U << ZXC_SPL_MATCH_SPLIT_CTX_BITS];
-static_assert(ZXC_SPL_MATCH_SPLIT_CTX_BITS <= CHAR_BIT,
-              "a context is recorded in one byte of buf_split");
-/** @} */
 
 /** @brief Encoder Huffman code-length cap for a compression @p level: levels below
  *         ::ZXC_LEVEL_ULTRA use ::ZXC_HUF_MAX_CODE_LEN_DENSITY, ::ZXC_LEVEL_ULTRA uses
@@ -1184,7 +1248,8 @@ typedef struct {
  */
 static ZXC_ALWAYS_INLINE zxc_lz77_params_t zxc_get_lz77_params(const int level) {
     // The distance floor stops at level 5: the slow levels keep every distance.
-    // Match splitting at levels 3-5 only: 1-2 are PAK, 6-7 keep every escape.
+    // Default match splitting at levels 3-5 only: 1-2 are PAK; favor_decode_speed
+    // also reaches 6-7.
     // search_depth, sufficient_len, use_lazy, lazy_attempts, lazy_len_threshold, step_base,
     // step_shift, min_offset, split_max
     static const zxc_lz77_params_t table[7] = {
@@ -1463,6 +1528,20 @@ static ZXC_ALWAYS_INLINE uint8_t zxc_hash8(const uint8_t* p) {
 }
 
 /**
+ * @brief Block header integrity (FORMAT.md Sec 4.1, 7.1): checksum byte matches,
+ *        Block Flags and Reserved are 0.
+ *
+ * @param[in] p The 8 header bytes, checksum included.
+ * @return 1 when the header is sound, 0 otherwise.
+ */
+static ZXC_ALWAYS_INLINE int zxc_block_header_ok(const uint8_t* p) {
+    uint8_t temp[ZXC_BLOCK_HEADER_SIZE];
+    ZXC_MEMCPY(temp, p, ZXC_BLOCK_HEADER_SIZE);
+    temp[7] = 0;  // The checksum covers the header with its own byte zeroed
+    return p[7] == zxc_hash8(temp) && (p[1] | p[2]) == 0;
+}
+
+/**
  * @brief Computes the 2-byte checksum for file and dictionary headers.
  *
  * Two multiplies in a chain: the first half is mixed, the second is added and
@@ -1514,7 +1593,8 @@ static ZXC_ALWAYS_INLINE void zxc_copy16(void* dst, const void* src) {
 /**
  * @brief Copies 32 bytes from source to destination using SIMD when available.
  *
- * Uses AVX2 on x86, NEON on ARM64/ARM32, or two 16-byte copies as fallback.
+ * Uses AVX2/AVX-512, two SSE2/NEON halves, two 16-byte halves on fast-misaligned
+ * RISC-V without V, otherwise one 32-byte memcpy.
  *
  * @param[out] dst Pointer to the destination memory block.
  * @param[in] src Pointer to the source memory block.
@@ -1533,9 +1613,34 @@ static ZXC_ALWAYS_INLINE void zxc_copy32(void* dst, const void* src) {
     const uint8x16_t b = vld1q_u8((const uint8_t*)src + 16);
     vst1q_u8((uint8_t*)dst, a);
     vst1q_u8((uint8_t*)dst + 16, b);
+#elif defined(__riscv_misaligned_fast) && !defined(__riscv_vector)
+    uint8_t a[16], b[16];
+    ZXC_MEMCPY(a, src, 16);
+    ZXC_MEMCPY(b, (const uint8_t*)src + 16, 16);
+    ZXC_MEMCPY(dst, a, 16);
+    ZXC_MEMCPY((uint8_t*)dst + 16, b, 16);
 #else
     ZXC_MEMCPY(dst, src, 32);
 #endif
+}
+
+// Portable De Bruijn ctz for compilers without a bit-scan builtin; x must be
+// non-zero. Always compiled so the unit tests can check every bit position:
+// no CI compiler reaches the #else branches that use them.
+static ZXC_ALWAYS_INLINE int zxc_ctz32_debruijn(const uint32_t x) {
+    static const int DeBruijn32[32] = {0,  1,  28, 2,  29, 14, 24, 3,  30, 22, 20,
+                                       15, 25, 17, 4,  8,  31, 27, 13, 23, 21, 19,
+                                       16, 7,  26, 12, 18, 6,  11, 5,  10, 9};
+    return DeBruijn32[((uint32_t)((x & (0U - x)) * 0x077CB531U)) >> 27];
+}
+
+static ZXC_ALWAYS_INLINE int zxc_ctz64_debruijn(const uint64_t x) {
+    // Table and multiplier must come from the same sequence (0x03F79D71B4CB0A89).
+    static const int Debruijn64[64] = {
+        0,  1,  48, 2,  57, 49, 28, 3,  61, 58, 50, 42, 38, 29, 17, 4,  62, 55, 59, 36, 53, 51,
+        43, 22, 45, 39, 33, 30, 24, 18, 12, 5,  63, 47, 56, 27, 60, 41, 37, 16, 54, 35, 52, 21,
+        44, 32, 23, 11, 46, 26, 40, 15, 34, 20, 31, 10, 25, 14, 19, 9,  13, 8,  7,  6};
+    return Debruijn64[((x & (0ULL - x)) * 0x03F79D71B4CB0A89ULL) >> 58];
 }
 
 /**
@@ -1556,11 +1661,7 @@ static ZXC_ALWAYS_INLINE int zxc_ctz32(const uint32_t x) {
     _BitScanForward(&r, x);
     return (int)r;
 #else
-    // Fallback De Bruijn (32 bits)
-    static const int DeBruijn32[32] = {0,  1,  28, 2,  29, 14, 24, 3,  30, 22, 20,
-                                       15, 25, 17, 4,  8,  31, 27, 13, 23, 21, 19,
-                                       16, 7,  26, 12, 18, 6,  11, 5,  10, 9};
-    return DeBruijn32[((uint32_t)((x & (0U - x)) * 0x077CB531U)) >> 27];
+    return zxc_ctz32_debruijn(x);
 #endif
 }
 
@@ -1589,12 +1690,7 @@ static ZXC_ALWAYS_INLINE int zxc_ctz64(const uint64_t x) {
     _BitScanForward(&r, (uint32_t)(x >> 32));
     return 32 + (int)r;
 #else
-    // Fallback De Bruijn for non-GCC/non-MSVC compilers
-    static const int Debruijn64[64] = {
-        0,  1,  48, 2,  57, 49, 28, 3,  61, 58, 50, 42, 38, 29, 17, 4,  62, 55, 59, 36, 53, 51,
-        43, 22, 45, 39, 33, 30, 24, 18, 12, 5,  63, 47, 56, 27, 60, 41, 37, 16, 54, 35, 52, 21,
-        44, 32, 23, 11, 46, 26, 40, 15, 34, 20, 31, 10, 25, 14, 19, 9,  13, 8,  7,  6};
-    return Debruijn64[((x & (0ULL - x)) * 0x03F79D71B4CA8B09ULL) >> 58];
+    return zxc_ctz64_debruijn(x);
 #endif
 }
 
@@ -1922,47 +2018,83 @@ typedef struct {
     uint8_t* literals;                          /**< Buffer for literal bytes. */
 
     // Cold zone: configuration / scratch / resizeable.
-    uint8_t* lit_buffer;            /**< Scratch buffer for literals (RLE / Huffman). */
-    size_t lit_buffer_cap;          /**< Current capacity of the scratch buffer. */
-    uint8_t* work_buf;              /**< Padded scratch buffer for buffer-API decompression. */
-    size_t work_buf_cap;            /**< Capacity of the work buffer. */
-    uint8_t* tok_buffer;            /**< Decode scratch for a Huffman-coded SPL token
-                                         section (enc_tok == HUFFMAN); NULL on compress.
-                                         Heap decode contexts defer it (with pivco_scratch)
-                                         to the first entropy section, see entropy_block. */
-    size_t tok_buffer_cap;          /**< Capacity of tok_buffer in bytes. */
-    uint8_t* pivco_scratch;         /**< Level ping-pong scratch for PivCo decode. */
-    size_t pivco_scratch_cap;       /**< Capacity of pivco_scratch in bytes. */
-    void* entropy_block;            /**< Lazy allocation backing tok_buffer + pivco_scratch
-                                         (heap decode contexts, first entropy block only).
-                                         NULL on compress contexts and static workspaces.
-                                         Freed by zxc_cctx_free. */
-    uint8_t* opt_scratch;           /**< Optimal-parser DP scratch (level >= 6 only,
-                                         lazy-allocated, packs dp/parent_len/parent_off/actions).
-                                         Also the Huffman code-length builder's and
-                                         nudge's scratch (::ZXC_HUF_NUDGE_SCRATCH_SIZE). */
-    size_t opt_scratch_cap;         /**< Current capacity of opt_scratch in bytes. */
-    int checksum_enabled;           /**< 1 if checksum calculation/verification is enabled. */
-    int compression_level;          /**< Compression level. */
-    size_t dict_size;               /**< Dictionary prefill size (0 = no dictionary). */
-    uint8_t* dict_buffer;           /**< [dict | data] concat scratch carved from memory_block
-                                         when dict_size > 0 (NULL otherwise). */
-    size_t dict_buffer_cap;         /**< Capacity of dict_buffer in bytes (0 = none). */
-    zxc_dict_huf_state_t* dict_huf; /**< Tree-at-attach state (PivCo tree + codes + code
-                                         lengths), carved from the workspace only when
-                                         dict_size > 0 (NULL otherwise); built once by
-                                         zxc_cctx_attach_dict_huf. Valid iff dict_huf_tree_ok. */
-    int dict_huf_tree_ok;           /**< 1 when *dict_huf is built and valid. */
-    uint32_t* lit_freq_acc;         /**< Trainer hook: when non-NULL, the SPL encoder
-                                         accumulates post-LZ literal byte frequencies here
-                                         (256 entries). NULL outside dictionary training. */
+    uint8_t* lit_buffer;               /**< Scratch buffer for literals (RLE / Huffman). */
+    size_t lit_buffer_cap;             /**< Current capacity of the scratch buffer. */
+    uint8_t* work_buf;                 /**< Padded scratch buffer for buffer-API decompression. */
+    size_t work_buf_cap;               /**< Capacity of the work buffer. */
+    uint8_t* tok_buffer;               /**< Decode scratch for a Huffman-coded SPL token
+                                            section (enc_tok == HUFFMAN); NULL on compress.
+                                            Heap decode contexts defer it (with pivco_scratch)
+                                            to the first entropy section, see entropy_block. */
+    size_t tok_buffer_cap;             /**< Capacity of tok_buffer in bytes. */
+    uint8_t* pivco_scratch;            /**< Level ping-pong scratch for PivCo decode. */
+    size_t pivco_scratch_cap;          /**< Capacity of pivco_scratch in bytes. */
+    void* entropy_block;               /**< Lazy allocation backing tok_buffer + pivco_scratch
+                                            (heap decode contexts, first entropy block only).
+                                            NULL on compress contexts and static workspaces.
+                                            Freed by zxc_cctx_free. */
+    uint8_t* opt_scratch;              /**< Optimal-parser DP scratch (level >= 6 only,
+                                            lazy-allocated, packs dp/parent_len/parent_off/actions).
+                                            Also the Huffman code-length builder's and
+                                            nudge's scratch (::ZXC_HUF_NUDGE_SCRATCH_SIZE). */
+    size_t opt_scratch_cap;            /**< Current capacity of opt_scratch in bytes. */
+    int checksum_enabled;              /**< 1 if checksum calculation/verification is enabled. */
+    int compression_level;             /**< Compression level. */
+    uint8_t split_budget_pct;          /**< ZXC_C_FAVOR_DECODE_SPEED: growth budget in
+                                            percent, 0 = off. */
+    size_t dict_size;                  /**< Dictionary prefill size (0 = no dictionary). */
+    uint8_t* dict_buffer;              /**< [dict | data] concat scratch carved from memory_block
+                                            when dict_size > 0 (NULL otherwise). */
+    size_t dict_buffer_cap;            /**< Capacity of dict_buffer in bytes (0 = none). */
+    zxc_dict_huf_state_t* dict_huf;    /**< Tree-at-attach state (PivCo tree + codes + code
+                                            lengths), carved from the workspace only when
+                                            dict_size > 0 (NULL otherwise); built once by
+                                            zxc_cctx_attach_dict_huf. Valid iff dict_huf_tree_ok. */
+    uint64_t dict_buffer_gen;          /**< Identity of the dictionary at the start of
+                                            dict_buffer (0 = unknown, reload). */
+    struct zxc_dict_snap_s* dict_snap; /**< Seeded-table snapshot (compression with a
+                                            dictionary), NULL if none. */
+    uint32_t* lit_freq_acc;            /**< Trainer hook: when non-NULL, the SPL encoder
+                                            accumulates post-LZ literal byte frequencies here
+                                            (256 entries). NULL outside dictionary training. */
 
     // Block-size derived parameters (computed once at init).
     size_t chunk_size;    /**< Effective block size in bytes. */
     uint32_t offset_bits; /**< log2(chunk_size) - governs epoch_mark shift. */
     uint32_t offset_mask; /**< (1U << offset_bits) - 1 */
     uint32_t max_epoch;   /**< 1U << (32 - offset_bits) */
+    int dict_huf_tree_ok; /**< 1 when *dict_huf is built and valid. */
 } zxc_cctx_t;
+
+/**
+ * @brief Tables as seeded from a dictionary, restored instead of re-seeding
+ *        (see zxc_lz_begin_block). One allocation: header, tables, chain, dict.
+ */
+typedef struct zxc_dict_snap_s {
+    size_t capacity;      /**< Largest dictionary it holds. */
+    size_t dict_size;     /**< Size of @c dict (0 = none). */
+    size_t n;             /**< List mode: live slots after seeding. */
+    uint64_t dict_gen;    /**< Identity of @c dict (0 = unknown, compare bytes). */
+    uint64_t input_gen;   /**< Identity of the current input's dictionary (0 = unknown). */
+    uint32_t offset_bits; /**< ctx->offset_bits the entries were encoded with. */
+    uint32_t epoch;       /**< Copy mode: epoch the copied entries carry. */
+    int use_hash5;        /**< Hash variant the entries were computed with. */
+    int valid;            /**< 1 when @c tables and @c chain hold a snapshot. */
+    int copy;             /**< 1: whole-table copy; 0: list of live slots. */
+    uint16_t* chain;      /**< chain_table[0, stable) after seeding. */
+    uint8_t* tables;      /**< Copy mode: hash_table then hash_tags. List mode: slots,
+                               positions (16-bit each) then tags. */
+    uint8_t* dict;        /**< Copy of the dictionary, to recognise it. */
+} zxc_dict_snap_t;
+
+/** @brief Most live slots in list mode; more use copy mode. */
+#define ZXC_DICT_SNAP_LIST_MAX (ZXC_LZ_HASH_SIZE / 8)
+
+/** @brief Bytes of @c tables: the larger of the two modes. */
+#define ZXC_DICT_SNAP_TABLES_SIZE (ZXC_LZ_HASH_SIZE * (sizeof(uint32_t) + sizeof(uint8_t)))
+
+/** @brief Snapshot bytes zxc_cctx_init allocates for @p dict_size (0 = none). */
+size_t zxc_dict_snap_size(size_t dict_size);
 
 /**
  * @brief Initialises a ZXC compression / decompression context in place.
@@ -1977,10 +2109,12 @@ typedef struct {
  * @param[in]  checksum_enabled  Non-zero to enable checksum computation.
  * @param[in]  dict_size         Dictionary prefill size; when > 0 an extra
  *                               [dict | data] concat buffer is carved into the
- *                               workspace and @c ctx->dict_buffer is set.
+ *                               workspace and @c ctx->dict_buffer is set; with
+ *                               @p mode == 1, a snapshot is also allocated.
  *
  * @return @c ZXC_OK on success, or a negative @ref zxc_error_t code (notably
- *         @c ZXC_ERROR_MEMORY on allocation failure).
+ *         @c ZXC_ERROR_MEMORY on allocation failure). @p ctx is cleared either
+ *         way, so zxc_cctx_free() may follow a failure.
  */
 int zxc_cctx_init(zxc_cctx_t* ctx, const size_t chunk_size, const int mode, const int level,
                   const int checksum_enabled, const size_t dict_size);
@@ -2119,10 +2253,31 @@ int zxc_compress_chunk_wrapper(zxc_cctx_t* RESTRICT ctx, const uint8_t* RESTRICT
                                const size_t src_sz, uint8_t* RESTRICT dst, const size_t dst_cap,
                                const uint64_t block_index);
 
+/**
+ * @brief Fixed-output twin of zxc_compress_chunk_wrapper(): compresses as much
+ *        of @p src as fits in @p dst_cap bytes into one block.
+ *
+ * @param[in,out] ctx         Compression context, carved for all of @p src.
+ * @param[in]     src         Input, prefixed by the dictionary content when one is active.
+ * @param[in]     src_sz      Size of @p src, that prefix included.
+ * @param[out]    dst         Destination buffer.
+ * @param[in]     dst_cap     Output size to fill, the checksum included when enabled.
+ * @param[in]     block_index Checksum seed.
+ * @param[out]    consumed    Input bytes the block holds, the prefix excluded.
+ * @return Bytes written (> 0), or a negative @ref zxc_error_t.
+ */
+int zxc_compress_chunk_destsize(zxc_cctx_t* RESTRICT ctx, const uint8_t* RESTRICT src,
+                                const size_t src_sz, uint8_t* RESTRICT dst, const size_t dst_cap,
+                                const uint64_t block_index, size_t* RESTRICT consumed);
+
 /** @brief @ref zxc_compress_block, its checksum seeded with @p block_index (public entry: 0). */
 int64_t zxc_compress_block_at(zxc_cctx* cctx, const void* RESTRICT src, size_t src_size,
-                              void* RESTRICT dst, size_t dst_capacity,
-                              const zxc_compress_opts_t* opts, uint64_t block_index);
+                              void* RESTRICT dst, size_t dst_capacity, const zxc_cparams_t* opts,
+                              uint64_t block_index);
+
+/** @brief Parameters a public context carries, for the FILE* and push paths. */
+const zxc_cparams_t* zxc_cctx_params(const zxc_cctx* cctx);
+const zxc_dparams_t* zxc_dctx_params(const zxc_dctx* dctx);
 
 // ---------------------------------------------------------------------------
 // Internal frame primitives.
@@ -2156,14 +2311,16 @@ typedef struct {
  * @param[in]  dst_capacity  Total capacity of @p dst in bytes.
  * @param[in]  chunk_size    Block size to encode in the header.
  * @param[in]  has_checksum  Non-zero if the checksum bit must be set.
- * @param[in]  dict_id       Dictionary ID (0 = no dictionary).
+ * @param[in]  has_dict      Non-zero if the archive needs a dictionary.
+ * @param[in]  dict_id       Dictionary ID, stored when @p has_dict.
  * @param[in]  has_seek      Non-zero if the archive will carry a SEK block.
  *
  * @return Number of bytes written (@c ZXC_FILE_HEADER_SIZE) on success,
  *         or @c ZXC_ERROR_DST_TOO_SMALL if @p dst_capacity is insufficient.
  */
 int zxc_write_file_header(uint8_t* RESTRICT dst, const size_t dst_capacity, const size_t chunk_size,
-                          const int has_checksum, const uint32_t dict_id, const int has_seek);
+                          const int has_checksum, const int has_dict, const uint32_t dict_id,
+                          const int has_seek);
 
 /**
  * @brief Validates and reads the ZXC file header from @p src.
@@ -2177,8 +2334,10 @@ int zxc_write_file_header(uint8_t* RESTRICT dst, const size_t dst_capacity, cons
  *                               block size. May be @c NULL.
  * @param[out] out_has_checksum  Optional pointer that receives the checksum
  *                               flag. May be @c NULL.
+ * @param[out] out_has_dict      Optional pointer that receives the dictionary
+ *                               flag. May be @c NULL.
  * @param[out] out_dict_id       Optional pointer that receives the dictionary
- *                               ID (0 if none). May be @c NULL.
+ *                               ID, 0 when the flag is clear. May be @c NULL.
  * @param[out] out_has_seek      Optional pointer that receives the seek-table
  *                               flag. May be @c NULL.
  *
@@ -2187,14 +2346,15 @@ int zxc_write_file_header(uint8_t* RESTRICT dst, const size_t dst_capacity, cons
  *         @c ZXC_ERROR_BAD_VERSION).
  */
 int zxc_read_file_header(const uint8_t* RESTRICT src, const size_t src_size, size_t* out_block_size,
-                         int* out_has_checksum, uint32_t* out_dict_id, int* out_has_seek);
+                         int* out_has_checksum, int* out_has_dict, uint32_t* out_dict_id,
+                         int* out_has_seek);
 
 /** @brief The verdict on @p n bytes too short for a frame: the header speaks first,
  *  then @ref ZXC_ERROR_SRC_TOO_SMALL. */
 static inline int zxc_short_input_verdict(const uint8_t* p, const size_t n) {
     size_t chunk = 0;
     const int rc = zxc_read_file_header(p, n < ZXC_FILE_HEADER_SIZE ? n : ZXC_FILE_HEADER_SIZE,
-                                        &chunk, NULL, NULL, NULL);
+                                        &chunk, NULL, NULL, NULL, NULL);
     return rc != ZXC_OK ? rc : ZXC_ERROR_SRC_TOO_SMALL;
 }
 
@@ -2225,10 +2385,9 @@ static ZXC_ALWAYS_INLINE zxc_scan_src_t zxc_scan_src_mem(const uint8_t* data, co
 
 /** @brief What @ref zxc_scan_container learns about a container. */
 typedef struct {
-    uint64_t dsize;         /**< Sum of the stored decompressed sizes. */
-    uint64_t frames;        /**< ZXC frames. */
-    uint32_t first_dict_id; /**< Dictionary id of the first frame, 0 without one. */
-    int uses_dict;          /**< A frame bound to a dictionary. */
+    uint64_t dsize;  /**< Sum of the stored decompressed sizes. */
+    uint64_t frames; /**< ZXC frames. */
+    int uses_dict;   /**< A frame bound to a dictionary. */
 } zxc_container_info_t;
 
 /**
@@ -2252,10 +2411,11 @@ int zxc_container_next(const zxc_scan_src_t* src, uint64_t pos);
  * @param[out] start Offset of the frame's header.
  * @param[out] info  Its header and footer, checked like zxc_get_frame_info().
  * @param[out] footer_len Footer bytes, digest included; may be NULL.
+ * @param[out] has_dict   The header's dictionary flag; may be NULL.
  * @return @ref ZXC_OK, or a negative @ref zxc_error_t.
  */
 int zxc_scan_frame(const zxc_scan_src_t* src, uint64_t end, uint64_t* start, zxc_frame_info_t* info,
-                   size_t* footer_len);
+                   size_t* footer_len, int* has_dict);
 
 /**
  * @brief The frame that must span all of @p src: zxc_get_frame_info() and its
@@ -2425,10 +2585,11 @@ static inline size_t zxc_frame_tail_len(const uint64_t total) {
  * @param[in]  total      Bytes of the whole input.
  * @param[out] info       Filled on success.
  * @param[out] footer_len Footer bytes, digest included; may be NULL.
+ * @param[out] has_dict   The header's dictionary flag; may be NULL.
  * @return @ref ZXC_OK, or a negative @ref zxc_error_t.
  */
 int zxc_read_frame_info(const uint8_t* header, const uint8_t* tail, size_t tail_len, uint64_t total,
-                        zxc_frame_info_t* info, size_t* footer_len);
+                        zxc_frame_info_t* info, size_t* footer_len, int* has_dict);
 
 /** @brief Copies the fields of @p got that fit the caller's @p info_size bytes. */
 static ZXC_ALWAYS_INLINE void zxc_frame_info_copy(zxc_frame_info_t* info, const size_t info_size,

@@ -3,9 +3,9 @@ name: Multi-Architecture Build
 on:
   workflow_dispatch:
   push:
-    branches: [ main ]
+    branches: [ main, 'release/**' ]
   pull_request:
-    branches: [ main, candidate ]
+    branches: [ main, 'release/**' ]
 
 permissions:
   contents: read
@@ -22,6 +22,7 @@ jobs:
     name: "Tier 1: ${{ matrix.name }}"
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 10
+    continue-on-error: ${{ matrix.runner == 'ubuntu-24.04-riscv' }}
     strategy:
       fail-fast: false
       matrix:
@@ -35,6 +36,8 @@ jobs:
           - { name: "x86_64 (ubuntu 26.04)", runner: ubuntu-26.04, os: linux }
           - { name: "i386 (ubuntu 26.04)", runner: ubuntu-26.04, os: linux, install_32bit_x86: true, arch_flags: "-m32" }
           - { name: "arm64 (ubuntu 26.04)", runner: ubuntu-26.04-arm, os: linux }
+          # RISE runner (TH1520, C910): fast misaligned accesses, the path QEMU does not test.
+          - { name: "riscv64 (ubuntu 24.04, RISE)", runner: ubuntu-24.04-riscv, os: linux, install_gcc14: true, arch_flags: "-mtune=generic-ooo" }
           - { name: "x86_64 (windows 2022)", runner: windows-2022, os: windows, cmake_arch: x64 }
           - { name: "i386 (windows 2022)", runner: windows-2022, os: windows, cmake_arch: Win32 }
           - { name: "x86_64 (windows 2025)", runner: windows-2025, os: windows, cmake_arch: x64 }
@@ -58,6 +61,16 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y gcc-multilib g++-multilib
+
+      - name: Install GCC 14 (riscv64)
+        if: matrix.install_gcc14
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y cmake gcc-14 g++-14
+          echo "CC=gcc-14" >> "$GITHUB_ENV"
+          echo "CXX=g++-14" >> "$GITHUB_ENV"
+          uname -r
+          grep -m1 '^isa' /proc/cpuinfo || true
 
       - name: Configure, Build & Test (Static & Shared)
         shell: bash
@@ -303,7 +316,8 @@ jobs:
   # build per job carries all per-ISA variants; the emulated CPU model makes the
   # runtime dispatcher select that job's tier:
   #   -mrm  Merom (Core 2)  -> SSE2 tier    (sub-AVX2 detection -> _default,
-  #                            which carries the SSE2 paths: x86-64 baseline)
+  #                            which carries the SSE2 paths: x86-64 baseline);
+  #                            in ubuntu:26.04, the runner's glibc is amd64v3
   #   -hsw  Haswell         -> AVX2 tier     (gate = AVX2+BMI1+BMI2+LZCNT,
   #                            all present on Haswell; Merom has none)
   #   -icx  Ice Lake Server -> AVX-512 tier  (F+BW+VBMI2 plus BMI1/BMI2/LZCNT;
@@ -315,11 +329,13 @@ jobs:
   #   -dmr  Diamond Rapids  -> APX; its AVX-512 also makes the dispatcher pick
   #                            the AVX-512 tier, now in APX encodings. Needs
   #                            GCC >= 14 (ubuntu-26.04 ships 15) and SDE >= 9.48.
+  # Trimmed builds (ZXC_BUILD_SIMD_VARIANTS): on -icx, an AVX-512 CPU runs the AVX2 variant.
   # ===========================================================================
   build-amd64-sde:
-    name: "Tier ${{ matrix.tier }}: x86_64 (sde ${{ matrix.simd }})"
+    name: "Tier ${{ matrix.tier }}: x86_64 (sde ${{ matrix.simd }}${{ matrix.build_simd_variants && format(', {0}', matrix.build_simd_variants) || '' }}${{ matrix.dict == 'OFF' && ', no dict' || '' }})"
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 10
+    container: ${{ matrix.container }}
     strategy:
       fail-fast: false
       matrix:
@@ -327,6 +343,7 @@ jobs:
           - simd: sse2
             tier: 2
             runner: ubuntu-latest
+            container: ubuntu:26.04
             sde_chip: mrm
           - simd: avx2
             tier: 2
@@ -336,6 +353,30 @@ jobs:
             tier: 2
             runner: ubuntu-latest
             sde_chip: icx
+          # Trimmed builds
+          - simd: sse2
+            tier: 2
+            runner: ubuntu-latest
+            container: ubuntu:26.04
+            sde_chip: mrm
+            build_simd_variants: minimal
+          - simd: avx2
+            tier: 2
+            runner: ubuntu-latest
+            sde_chip: hsw
+            build_simd_variants: minimal
+            dict: "OFF"
+          - simd: avx-512
+            tier: 2
+            runner: ubuntu-latest
+            sde_chip: icx
+            build_simd_variants: decoder
+          - simd: avx-512
+            tier: 2
+            runner: ubuntu-latest
+            sde_chip: icx
+            build_simd_variants: minimal
+            dict: "OFF"
           # Tier 3
           - simd: apx
             tier: 3
@@ -353,16 +394,33 @@ jobs:
 
       - name: Install build tools
         run: |
-          sudo apt-get update
-          sudo apt-get install -y cmake build-essential
+          SUDO=$(command -v sudo || true)  # none in the container
+          $SUDO apt-get update
+          $SUDO env DEBIAN_FRONTEND=noninteractive \
+            apt-get install -y cmake build-essential curl xz-utils ca-certificates
+
+      - name: Restore SDE cache
+        id: sde-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: sde.tar.xz
+          key: sde-lin-${{ env.SDE_SHA256 }}
 
       - name: Install Intel SDE (pinned + checksum-verified)
         run: |
-          curl -fsSL -o sde.tar.xz "$SDE_URL"
+          # The checksum below also covers a tarball restored from the cache.
+          [ -f sde.tar.xz ] || curl -fsSL -o sde.tar.xz "$SDE_URL"
           echo "${SDE_SHA256}  sde.tar.xz" | sha256sum -c -
           mkdir -p "$HOME/sde"
           tar -xf sde.tar.xz -C "$HOME/sde" --strip-components=1
           echo "$HOME/sde" >> "$GITHUB_PATH"
+
+      - name: Save SDE cache
+        if: github.ref == 'refs/heads/main' && steps.sde-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: sde.tar.xz
+          key: ${{ steps.sde-cache.outputs.cache-primary-key }}
 
       - name: Configure, Build & Test (Static & Shared) under SDE
         shell: bash
@@ -378,6 +436,12 @@ jobs:
           EXTRA_ARGS=()
           if [ -n "${{ matrix.cmake_c_flags }}" ]; then
               EXTRA_ARGS+=(-DCMAKE_C_FLAGS="${{ matrix.cmake_c_flags }}")
+          fi
+          if [ -n "${{ matrix.build_simd_variants }}" ]; then
+              EXTRA_ARGS+=(-DZXC_BUILD_SIMD_VARIANTS="${{ matrix.build_simd_variants }}")
+          fi
+          if [ -n "${{ matrix.dict }}" ]; then
+              EXTRA_ARGS+=(-DZXC_ENABLE_DICT="${{ matrix.dict }}")
           fi
 
           for LIB_TYPE in "STATIC" "SHARED"; do
@@ -403,6 +467,71 @@ jobs:
               $SDE ./"$BUILD_DIR"/zxc_test
               $SDE ./"$BUILD_DIR"/zxc_conformance_test ./tests/conformance
               $SDE ./"$BUILD_DIR"/zxc_format_golden_test ./tests/format/golden
+
+              echo ">>> Completed Build: $LIB_TYPE"
+              echo ""
+          done
+
+  # MSVC's AVX-512 variant under SDE: hosted runners do not all have VBMI2.
+  build-windows-sde:
+    name: "Tier 2: x86_64 (windows 2025, sde avx-512)"
+    runs-on: windows-2025
+    timeout-minutes: 15
+    env:
+      SDE_URL: "https://downloadmirror.intel.com/915934/sde-external-10.8.0-2026-03-15-win.tar.xz"
+      SDE_SHA256: "176f87c80eb42bb91b73e1428f4a0fd067df322f901f9b4359b20b86b92c2bae"
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Restore SDE cache
+        id: sde-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: sde.tar.xz
+          key: sde-win-${{ env.SDE_SHA256 }}
+
+      - name: Install Intel SDE (pinned + checksum-verified)
+        shell: bash
+        run: |
+          # The checksum below also covers a tarball restored from the cache.
+          [ -f sde.tar.xz ] || curl -fsSL -o sde.tar.xz "$SDE_URL"
+          echo "${SDE_SHA256}  sde.tar.xz" | sha256sum -c -
+          # SDE 10.8 fails to start from a path with a one-character directory.
+          SDE_DIR="/c/zxc-sde"
+          mkdir -p "$SDE_DIR"
+          tar -xf sde.tar.xz -C "$SDE_DIR" --strip-components=1
+          cygpath -w "$SDE_DIR" >> "$GITHUB_PATH"
+
+      - name: Save SDE cache
+        if: github.ref == 'refs/heads/main' && steps.sde-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: sde.tar.xz
+          key: ${{ steps.sde-cache.outputs.cache-primary-key }}
+
+      - name: Configure, Build & Test (Static & Shared) under SDE
+        shell: bash
+        run: |
+          SDE="sde -icx --"
+          for LIB_TYPE in "STATIC" "SHARED"; do
+              echo ">>> Starting Build: $LIB_TYPE"
+              BUILD_DIR="build_${LIB_TYPE}"
+
+              SHARED_FLAG="OFF"
+              if [ "$LIB_TYPE" == "SHARED" ]; then SHARED_FLAG="ON"; fi
+
+              cmake -S . -B "$BUILD_DIR" -A x64 \
+                  -DCMAKE_COMPILE_WARNING_AS_ERROR=ON \
+                  -DZXC_NATIVE_ARCH=OFF \
+                  -DBUILD_SHARED_LIBS=$SHARED_FLAG
+
+              cmake --build "$BUILD_DIR" --config Release --parallel
+
+              echo "Running Tests for $LIB_TYPE under Intel SDE (avx-512)..."
+              $SDE ./"$BUILD_DIR"/Release/zxc_test.exe
+              $SDE ./"$BUILD_DIR"/Release/zxc_conformance_test.exe ./tests/conformance
+              $SDE ./"$BUILD_DIR"/Release/zxc_format_golden_test.exe ./tests/format/golden
 
               echo ">>> Completed Build: $LIB_TYPE"
               echo ""

@@ -9,6 +9,7 @@
 #define ZXC_TEST_COMMON_H
 
 #include <fcntl.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -18,15 +19,41 @@
 #include <share.h>
 #endif
 
-#include "../include/zxc_buffer.h"
-#include "../include/zxc_error.h"
-#include "../include/zxc_pstream.h"
-#include "../include/zxc_seekable.h"
-#include "../include/zxc_stream.h"
-#include "../src/lib/zxc_internal.h"
+#include "../../include/zxc_buffer.h"
+#include "../../include/zxc_error.h"
+#include "../../include/zxc_pstream.h"
+#include "../../include/zxc_seekable.h"
+#include "../../include/zxc_stream.h"
+#include "../../src/lib/zxc_internal.h"
 
-/* Declarative test-table entry: TEST_CASE(test_foo) -> { "test_foo", test_foo } */
-#define TEST_CASE(fn) {#fn, fn}
+/* Declarative test-table entry: TEST_CASE(test_foo) -> { "test_foo", test_foo }.
+ * TEST_CASE_DICT: the test installs a dictionary, skipped under ZXC_NO_DICT. */
+#define TEST_CASE(fn) {#fn, fn, 0}
+/* Exit code of a run whose tests were all skipped: CTest and Meson report it. */
+#define TEST_SKIP_EXIT_CODE 77
+#define TEST_CASE_DICT(fn) {#fn, fn, 1}
+
+/* Dictionary sub-cases: skipped, and setters refuse, under ZXC_NO_DICT. */
+#ifdef ZXC_NO_DICT
+#define TEST_HAS_DICT 0
+#define TEST_DICT_OK ZXC_ERROR_DICT_UNSUPPORTED
+#else
+#define TEST_HAS_DICT 1
+#define TEST_DICT_OK ZXC_OK
+#endif
+
+/* --- Deprecated API (clang-cl takes the GCC pragmas) ------------------ */
+#if defined(__GNUC__) || defined(__clang__)
+#define ZXC_TEST_ALLOW_DEPRECATED_BEGIN \
+    _Pragma("GCC diagnostic push") _Pragma("GCC diagnostic ignored \"-Wdeprecated-declarations\"")
+#define ZXC_TEST_ALLOW_DEPRECATED_END _Pragma("GCC diagnostic pop")
+#elif defined(_MSC_VER)
+#define ZXC_TEST_ALLOW_DEPRECATED_BEGIN __pragma(warning(push)) __pragma(warning(disable : 4996))
+#define ZXC_TEST_ALLOW_DEPRECATED_END __pragma(warning(pop))
+#else
+#define ZXC_TEST_ALLOW_DEPRECATED_BEGIN
+#define ZXC_TEST_ALLOW_DEPRECATED_END
+#endif
 
 /* --- IO helper ---------------------------------------------------------- */
 
@@ -59,10 +86,36 @@ static inline void test_aligned_free(void* p) { free(p); }
 void zxc_test_srand(uint64_t seed);
 uint32_t zxc_test_rand(void);
 
+// Non-NULL, never dereferenced
+#define TEST_POISON_PTR ((void*)(uintptr_t)1)
+
+// malloc() exiting on failure; never NULL, even for 0
+static inline void* test_malloc(const size_t n) {
+    void* const p = malloc(n ? n : 1);
+    if (!p) {
+        perror("malloc");
+        exit(EXIT_FAILURE);
+    }
+    return p;
+}
+
+// tmpfile() exiting on failure
+static inline FILE* test_tmpfile(void) {
+    FILE* const f = tmpfile();
+    if (!f) {
+        perror("tmpfile");
+        exit(EXIT_FAILURE);
+    }
+    return f;
+}
+
 /* --- Data generators ---------------------------------------------------- */
 
 void gen_random_data(uint8_t* buf, size_t size);
 void gen_lz_data(uint8_t* buf, size_t size);
+/* Inline matches (6-19 bytes) mixed irregularly with escaped ones (20-160, on both
+ * sides of the 128-byte split cap), a few literals between. */
+void gen_split_data(uint8_t* buf, size_t size);
 
 /* --- File footer (FORMAT.md Sec 8) ------------------------------------- */
 
@@ -110,6 +163,21 @@ void fill_seek_data(uint8_t* buf, size_t size, uint8_t seed);
 int test_round_trip(const char* test_name, const uint8_t* input, size_t size, int level,
                     int checksum_enabled);
 
+/* --- Configured one-shot calls ------------------------------------------ */
+
+/* zxc_compress_cctx() on a throwaway context: level, block size (0 = default),
+ * block checksums, seek table. Negative zxc_error_t on failure. */
+int64_t test_compress_cfg(const void* src, size_t n, void* dst, size_t cap, int level,
+                          size_t block_size, int checksum, int seekable);
+/* One-shot through a context with ZXC_C_LEVEL and ZXC_C_FAVOR_DECODE_SPEED set
+ * (0 = off); the compressed size or a negative zxc_error_t. */
+int64_t test_compress_decode_speed(const void* src, size_t n, void* dst, size_t cap, int level,
+                                   int budget);
+
+/* zxc_decompress_dctx() on a throwaway context that verifies the checksums,
+ * which the one-shot zxc_decompress() no longer does. */
+int64_t test_decompress_verified(const void* src, size_t n, void* dst, size_t cap);
+
 /* --- Test function prototypes ------------------------------------------ */
 
 /* Buffer API */
@@ -117,12 +185,14 @@ int test_buffer_api(void);
 int test_buffer_api_scratch_buf(void);
 int test_min_dist_policy(void);
 int test_spl_match_split(void);
+int test_split_budget_pct(void);
 int test_buffer_error_codes(void);
 int test_get_decompressed_size(void);
 int test_frame_info(void);
 int test_footer_strictness(void);
 int test_decompress_inplace(void);
 int test_decompress_fast_vs_safe_path(void);
+int test_decompress_no_tail_margin(void);
 int test_max_compressed_size_logic(void);
 int test_decompress_empty_frame_null_dst(void);
 
@@ -132,6 +202,12 @@ int test_block_api_boundary_sizes(void);
 int test_block_api_tiny_capacity(void);
 int test_block_api_direct_decode(void);
 int test_block_api_large_block_varint(void);
+int test_block_api_invalid_varint(void);
+int test_block_api_bad_header(void);
+int test_block_api_destsize(void);
+int test_block_api_destsize_args(void);
+int test_block_api_destsize_dict(void);
+int test_block_api_destsize_ctx(void);
 int test_decompress_block_safe(void);
 int test_decompress_block_bound(void);
 
@@ -141,9 +217,13 @@ int test_context_api_empty_input(void);
 int test_context_api_seekable_frame(void);
 int test_context_api_seekable_compress(void);
 int test_cctx_level_raise_reinit(void);
-int test_cctx_zero_opts_defaults(void);
-int test_cctx_zero_opts_creation_values(void);
+int test_cctx_param_contract(void);
+int test_cctx_favor_decode_speed(void);
+int test_dctx_param_contract(void);
+int test_ctx_dict_copied(void);
+int test_cctx_configured_archives(void);
 int test_estimate_cctx_size(void);
+int test_estimate_cctx_memory(void);
 
 /* Static Context API */
 int test_static_ctx_roundtrip_all_levels(void);
@@ -159,6 +239,7 @@ int test_static_dctx_inplace(void);
 /* Stream API */
 int test_null_output_decompression(void);
 int test_stream_level_clamp(void);
+int test_stream_favor_decode_speed(void);
 int test_stream_corrupt_block_header(void);
 int test_stream_dry_run_size(void);
 int test_stream_oversized_dict(void);
@@ -184,6 +265,7 @@ int test_container_concat(void);
 int test_container_frame_walk(void);
 int test_container_engine_reuse(void);
 int test_container_seekable(void);
+int test_container_seekable_inplace(void);
 
 /* Push Streaming API (zxc_pstream.h) */
 int test_pstream_roundtrip_basic(void);
@@ -263,6 +345,7 @@ int test_seekable_with_checksum(void);
 int test_seekable_corrupted_block_checksum(void);
 int test_seekable_swapped_blocks_caught(void);
 int test_seekable_range_reports_short_reads(void);
+int test_seekable_invalid_varint_code(void);
 int test_seekable_work_buf_tail_pad(void);
 
 /* Seekable (multi-threaded) */
@@ -296,6 +379,8 @@ int test_encoder_output_pinned(void);
 /* Misc */
 int test_error_name(void);
 int test_library_info_api(void);
+int test_dict_build_support(void);
+int test_ctz_debruijn(void);
 
 /* Dictionary */
 int test_dict_zxd_roundtrip(void);
@@ -313,13 +398,17 @@ int test_dict_safe_loop_backref(void);
 int test_dict_seekable_roundtrip(void);
 int test_dict_train_roundtrip(void);
 int test_dict_train_no_frequent_patterns(void);
+int test_dict_train_size_overflow(void);
+int test_dict_huf_train_over_budget(void);
 int test_dict_seekable_mt_roundtrip(void);
 int test_dict_stream_dict_id_checks(void);
+int test_dict_id_zero(void);
 int test_dict_seekable_dict_id_checks(void);
 int test_dict_dctx_roundtrip(void);
 int test_dict_static_dctx_rejected(void);
 int test_dict_cctx_roundtrip(void);
 int test_dict_block_cctx_dict_reinit(void);
+int test_dict_block_seed_snapshot(void);
 int test_dict_ctx_table_cache_recovers(void);
 int test_dict_ctx_table_without_dict(void);
 int test_dict_oversized_rejected_everywhere(void);
@@ -327,6 +416,7 @@ int test_dict_block_huf_roundtrip(void);
 int test_dict_block_stored_block_size(void);
 int test_dict_id_collision_caught_by_checksum(void);
 int test_dict_checksum_cross_paths(void);
+int test_dict_nodict_frame_isolated(void);
 int test_dict_huf_zxd_roundtrip(void);
 int test_dict_huf_table_roundtrip(void);
 int test_dict_huf_degenerate_corpus(void);

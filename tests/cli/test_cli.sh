@@ -100,7 +100,7 @@ wait_for_file() {
 # 2. Basic Round-Trip
 echo "Testing Basic Round-Trip..."
 
-if ! "$ZXC_BIN" -z -k "$TEST_FILE_ARG"; then
+if ! "$ZXC_BIN" -z "$TEST_FILE_ARG"; then
     log_fail "Compression command failed (exit code $?)"
 fi
 
@@ -123,10 +123,10 @@ fi
 # Decompress to file
 rm -f "$TEST_FILE"
 sleep 1
-if ! "$ZXC_BIN" -d -k "$TEST_FILE_XC_ARG"; then
+if ! "$ZXC_BIN" -d "$TEST_FILE_XC_ARG"; then
      echo "Decompress to file failed. Retrying once..."
      sleep 1
-     if ! "$ZXC_BIN" -d -k "$TEST_FILE_XC_ARG"; then
+     if ! "$ZXC_BIN" -d "$TEST_FILE_XC_ARG"; then
         log_fail "Decompression to file failed."
      fi
 fi
@@ -168,7 +168,7 @@ fi
 # 4. Flags
 echo "Testing Flags..."
 # Level
-"$ZXC_BIN" -1 -k -f "$TEST_FILE_ARG"
+"$ZXC_BIN" -1 -f "$TEST_FILE_ARG"
 if [[ ! -f "$TEST_FILE_XC_BASH" ]]; then log_fail "Level 1 flag failed"; fi
 log_pass "Flag -1"
 
@@ -176,7 +176,7 @@ log_pass "Flag -1"
 touch "$TEST_DIR/out.zxc"
 touch "${TEST_FILE_XC_BASH}"
 set +e
-"$ZXC_BIN" -z -k "$TEST_FILE_ARG" > /dev/null 2>&1
+"$ZXC_BIN" -z "$TEST_FILE_ARG" > /dev/null 2>&1
 RET=$?
 set -e
 if [[ $RET -eq 0 ]]; then
@@ -185,7 +185,7 @@ else
      log_pass "Overwrite protection verified"
 fi
 
-"$ZXC_BIN" -z -k -f "$TEST_FILE_ARG"
+"$ZXC_BIN" -z -f "$TEST_FILE_ARG"
 if [[ $? -eq 0 ]]; then
    log_pass "Force overwrite (-f)"
 else
@@ -216,14 +216,14 @@ fi
 # 7. Version
 echo "Testing Version..."
 OUT_VER=$("$ZXC_BIN" -V)
-if [[ "$OUT_VER" == *"ZXC CLI"* && "$OUT_VER" =~ v[0-9]+\.[0-9]+\.[0-9]+ ]]; then
-    log_pass "Version flag"
+if [[ "$OUT_VER" == *"ZXC CLI"* && "$OUT_VER" =~ v[0-9]+\.[0-9]+\.[0-9]+\ \"[A-Za-z][A-Za-z0-9]*\" ]]; then
+    log_pass "Version flag (with code name)"
 else
-    log_fail "Version flag failed"
+    log_fail "Version flag failed (expected v<M.m.p> \"<CodeName>\"): $OUT_VER"
 fi
 
-# The banner names the target: "(<arch> <32|64>-bit <LE|BE>)", never "unknown".
-VER_TARGET_RE='^ZXC CLI \(([a-z0-9_]+) (32|64)-bit (LE|BE)\) v'
+# The banner names the target: "(build <arch> <32|64>-bit <LE|BE>)", never "unknown".
+VER_TARGET_RE='^ZXC CLI v[0-9.]+ "[A-Za-z0-9]+" \(build ([a-z0-9_]+) (32|64)-bit (LE|BE)\),'
 if [[ "$OUT_VER" =~ $VER_TARGET_RE ]]; then
     VER_ARCH=${BASH_REMATCH[1]}
     VER_ENDIAN=${BASH_REMATCH[3]}
@@ -242,14 +242,14 @@ fi
 
 # 8. Checksum
 echo "Testing Checksum..."
-"$ZXC_BIN" -C -k -f "$TEST_FILE_ARG"
+"$ZXC_BIN" -C -f "$TEST_FILE_ARG"
 if [[ ! -f "$TEST_FILE_XC_BASH" ]]; then log_fail "Checksum compression failed"; fi
 rm -f "$TEST_FILE"
 "$ZXC_BIN" -d "$TEST_FILE_XC_ARG"
 if [[ ! -f "$TEST_FILE" ]]; then log_fail "Checksum decompression failed"; fi
 log_pass "Checksum enabled (-C)"
 
-"$ZXC_BIN" -N -k -f "$TEST_FILE_ARG"
+"$ZXC_BIN" -N -f "$TEST_FILE_ARG"
 if [[ ! -f "$TEST_FILE_XC_BASH" ]]; then log_fail "No-Checksum compression failed"; fi
 rm -f "$TEST_FILE"
 "$ZXC_BIN" -d "$TEST_FILE_XC_ARG"
@@ -258,7 +258,7 @@ log_pass "Checksum disabled (-N)"
 
 # 9. Integrity Test (-t)
 echo "Testing Integrity Check (-t)..."
-"$ZXC_BIN" -z -k -f -C "$TEST_FILE_ARG"
+"$ZXC_BIN" -z -f -C "$TEST_FILE_ARG"
 
 # Valid file should pass and show "OK"
 OUT=$("$ZXC_BIN" -t "$TEST_FILE_XC_ARG")
@@ -294,7 +294,7 @@ fi
 echo "Testing archive checksum detection (-l)..."
 EMPTY="$TEST_DIR/empty"
 : > "$EMPTY"
-"$ZXC_BIN" -z -k -f -C "$EMPTY"
+"$ZXC_BIN" -z -f -C "$EMPTY"
 if ! wait_for_file "$EMPTY.zxc"; then
     log_fail "Could not create empty archive $EMPTY.zxc"
 fi
@@ -319,7 +319,7 @@ fi
 # A -N archive carries no checksum
 NOCK="$TEST_DIR/nochecksum"
 head -c 200000 "${TEST_FILE}.orig" > "$NOCK"
-"$ZXC_BIN" -z -k -f -N "$NOCK"
+"$ZXC_BIN" -z -f -N "$NOCK"
 if ! wait_for_file "$NOCK.zxc"; then
     log_fail "Could not create no-checksum archive $NOCK.zxc"
 fi
@@ -365,7 +365,7 @@ else
 fi
 
 # Section 9 corrupted the shared archive; recreate it
-"$ZXC_BIN" -z -k -f -C "$TEST_FILE_ARG"
+"$ZXC_BIN" -z -f -C "$TEST_FILE_ARG"
 
 # Piped input: checksum unknown, and the pipe still decodes
 set +e
@@ -418,7 +418,7 @@ fi
 
 # 10. Block Checksum Integrity
 echo "Testing Block Checksum Integrity..."
-"$ZXC_BIN" -z -k -f -C "$TEST_FILE_ARG"
+"$ZXC_BIN" -z -f -C "$TEST_FILE_ARG"
 
 # Flip the last byte of the last block's checksum, before the 8-byte EOF block
 # and the footer (digest, then the sizes whose lengths the last byte gives).
@@ -446,7 +446,7 @@ fi
 
 # 11. List Command (-l)
 echo "Testing List Command (-l)..."
-"$ZXC_BIN" -z -k -f -C "$TEST_FILE_ARG"
+"$ZXC_BIN" -z -f -C "$TEST_FILE_ARG"
 
 # Normal list mode
 OUT=$("$ZXC_BIN" -l "$TEST_FILE_XC_ARG")
@@ -478,7 +478,7 @@ fi
 # 12. Compression Levels (All)
 echo "Testing All Compression Levels..."
 for LEVEL in 1 2 3 4 5 6 7; do
-    "$ZXC_BIN" -$LEVEL -c -k "$TEST_FILE_ARG" > "$TEST_DIR/test_lvl${LEVEL}.zxc"
+    "$ZXC_BIN" -$LEVEL -c "$TEST_FILE_ARG" > "$TEST_DIR/test_lvl${LEVEL}.zxc"
     if [[ ! -f "$TEST_DIR/test_lvl${LEVEL}.zxc" ]]; then
         log_fail "Compression level $LEVEL failed"
     fi
@@ -499,7 +499,7 @@ echo "Testing Different Data Types..."
 # 13.1 Highly Repetitive Text (Best Compression)
 echo "  Testing repetitive data..."
 yes "Lorem ipsum dolor sit amet" | head -n 1000 > "$TEST_DIR/test_repetitive.txt"
-"$ZXC_BIN" -3 -k "$TEST_DIR/test_repetitive.txt"
+"$ZXC_BIN" -3 "$TEST_DIR/test_repetitive.txt"
 if [[ ! -f "$TEST_DIR/test_repetitive.txt.zxc" ]]; then
     log_fail "Repetitive data compression failed"
 fi
@@ -516,7 +516,7 @@ fi
 # 13.2 Binary Zeros (Highly Compressible)
 echo "  Testing binary zeros..."
 dd if=/dev/zero bs=1024 count=100 of="$TEST_DIR/test_zeros.bin" 2>/dev/null
-"$ZXC_BIN" -3 -k "$TEST_DIR/test_zeros.bin"
+"$ZXC_BIN" -3 "$TEST_DIR/test_zeros.bin"
 if [[ ! -f "$TEST_DIR/test_zeros.bin.zxc" ]]; then
     log_fail "Binary zeros compression failed"
 fi
@@ -533,7 +533,7 @@ fi
 # 13.3 Random Data (Incompressible - Should use RAW blocks)
 echo "  Testing random data (incompressible)..."
 dd if=/dev/urandom bs=1024 count=100 of="$TEST_DIR/test_random.bin" 2>/dev/null
-"$ZXC_BIN" -3 -k "$TEST_DIR/test_random.bin"
+"$ZXC_BIN" -3 "$TEST_DIR/test_random.bin"
 if [[ ! -f "$TEST_DIR/test_random.bin.zxc" ]]; then
     log_fail "Random data compression failed"
 fi
@@ -554,7 +554,7 @@ fi
 # 14. Large File Test (Performance Validation)
 echo "Testing Large Files..."
 dd if=/dev/zero bs=1M count=10 of="$TEST_DIR/test_large.bin" 2>/dev/null
-if ! "$ZXC_BIN" -3 -k "$TEST_DIR/test_large.bin"; then
+if ! "$ZXC_BIN" -3 "$TEST_DIR/test_large.bin"; then
     log_fail "Large file compression failed"
 fi
 if ! "$ZXC_BIN" -d -c "$TEST_DIR/test_large.bin.zxc" > "$TEST_DIR/test_large.dec"; then
@@ -578,7 +578,7 @@ fi
 # 16. Empty File Edge Case
 echo "Testing Empty File..."
 touch "$TEST_DIR/test_empty.txt"
-"$ZXC_BIN" -3 -k "$TEST_DIR/test_empty.txt"
+"$ZXC_BIN" -3 "$TEST_DIR/test_empty.txt"
 if [[ ! -f "$TEST_DIR/test_empty.txt.zxc" ]]; then
     log_fail "Empty file compression failed"
 fi
@@ -603,17 +603,23 @@ else
     log_fail "Stdin auto-detection failed (empty output)"
 fi
 
-# 18. Keep Source File (-k)
-echo "Testing Keep Source (-k)..."
+# 18. The input is kept by default; -k only says so
+echo "Testing Keep Source (default and -k)..."
 cp "$TEST_FILE" "$TEST_DIR/test_keep.txt"
-"$ZXC_BIN" -k "$TEST_DIR/test_keep.txt"
+"$ZXC_BIN" "$TEST_DIR/test_keep.txt"
+if [[ -f "$TEST_DIR/test_keep.txt" ]] && [[ -f "$TEST_DIR/test_keep.txt.zxc" ]]; then
+    log_pass "Source file kept by default"
+else
+    log_fail "Source file kept by default failed (source was deleted)"
+fi
+"$ZXC_BIN" -k -f "$TEST_DIR/test_keep.txt"
 if [[ -f "$TEST_DIR/test_keep.txt" ]] && [[ -f "$TEST_DIR/test_keep.txt.zxc" ]]; then
     log_pass "Keep source file (-k)"
 else
     log_fail "Keep source file failed (source was deleted)"
 fi
 
-# 18.1 Without -k, a symlink given as input is what gets removed: the link
+# 18.1 With --rm, a symlink given as input is what gets removed: the link
 #      goes, its target stays untouched (POSIX only: symlinks need privileges
 #      on Windows).
 case "$(uname -s 2>/dev/null)" in
@@ -621,7 +627,7 @@ case "$(uname -s 2>/dev/null)" in
     *)
         cp "$TEST_FILE" "$TEST_DIR/rm_target.txt"
         ln -s "rm_target.txt" "$TEST_DIR/rm_link.txt"
-        "$ZXC_BIN" -3 "$TEST_DIR/rm_link.txt"
+        "$ZXC_BIN" -3 --rm "$TEST_DIR/rm_link.txt"
         if [[ ! -L "$TEST_DIR/rm_link.txt" ]] && [[ ! -e "$TEST_DIR/rm_link.txt" ]] && \
            [[ -f "$TEST_DIR/rm_link.txt.zxc" ]] && cmp -s "$TEST_FILE" "$TEST_DIR/rm_target.txt"; then
             log_pass "Symlink input removal unlinks the link, keeps its target"
@@ -636,7 +642,7 @@ echo "Testing Multi-Threading..."
 
 # 19.1 Single Thread (baseline)
 echo "  Testing single thread (-T1)..."
-"$ZXC_BIN" -3 -T1 -c -k "$TEST_FILE_ARG" > "$TEST_DIR/test_T1.zxc"
+"$ZXC_BIN" -3 -T1 -c "$TEST_FILE_ARG" > "$TEST_DIR/test_T1.zxc"
 if [[ ! -f "$TEST_DIR/test_T1.zxc" ]]; then
     log_fail "Single thread compression failed"
 fi
@@ -650,7 +656,7 @@ fi
 
 # 19.2 Multi-Thread (2 threads)
 echo "  Testing 2 threads (-T2)..."
-"$ZXC_BIN" -3 -T2 -c -k "$TEST_FILE_ARG" > "$TEST_DIR/test_T2.zxc"
+"$ZXC_BIN" -3 -T2 -c "$TEST_FILE_ARG" > "$TEST_DIR/test_T2.zxc"
 if [[ ! -f "$TEST_DIR/test_T2.zxc" ]]; then
     log_fail "2-thread compression failed"
 fi
@@ -664,7 +670,7 @@ fi
 
 # 19.3 Multi-Thread (all threads)
 echo "  Testing all threads (-T0)..."
-"$ZXC_BIN" -3 -T0 -c -k "$TEST_FILE_ARG" > "$TEST_DIR/test_T0.zxc"
+"$ZXC_BIN" -3 -T0 -c "$TEST_FILE_ARG" > "$TEST_DIR/test_T0.zxc"
 if [[ ! -f "$TEST_DIR/test_T0.zxc" ]]; then
     log_fail "all-thread compression failed"
 fi
@@ -696,7 +702,7 @@ fi
 # 19.6 Large file with threads (performance validation)
 echo "  Testing large file with threads..."
 dd if=/dev/zero bs=1M count=5 of="$TEST_DIR/test_large_mt.bin" 2>/dev/null
-"$ZXC_BIN" -3 -T4 -c -k "$TEST_DIR/test_large_mt.bin" > "$TEST_DIR/test_large_mt.zxc"
+"$ZXC_BIN" -3 -T4 -c "$TEST_DIR/test_large_mt.bin" > "$TEST_DIR/test_large_mt.zxc"
 "$ZXC_BIN" -d -c "$TEST_DIR/test_large_mt.zxc" > "$TEST_DIR/test_large_mt.dec"
 if cmp -s "$TEST_DIR/test_large_mt.bin" "$TEST_DIR/test_large_mt.dec"; then
     log_pass "Large file multi-threading"
@@ -709,7 +715,7 @@ echo "Testing JSON Output (-j, --json)..."
 
 # 20.1 List mode with JSON (single file)
 echo "  Testing list mode with JSON (single file)..."
-"$ZXC_BIN" -z -k -f -C "$TEST_FILE_ARG"
+"$ZXC_BIN" -z -f -C "$TEST_FILE_ARG"
 JSON_OUT=$("$ZXC_BIN" -l -j "$TEST_FILE_XC_ARG")
 if [[ "$JSON_OUT" == *'"filename"'* ]] && \
    [[ "$JSON_OUT" == *'"compressed_size_bytes"'* ]] && \
@@ -757,7 +763,7 @@ fi
 
 # 20.4 Integrity check with JSON (valid file)
 echo "  Testing integrity check with JSON (valid file)..."
-"$ZXC_BIN" -z -k -f -C "$TEST_FILE_ARG"
+"$ZXC_BIN" -z -f -C "$TEST_FILE_ARG"
 JSON_OUT=$("$ZXC_BIN" -t -j "$TEST_FILE_XC_ARG")
 if [[ "$JSON_OUT" == *'"filename"'* ]] && \
    [[ "$JSON_OUT" == *'"status": "ok"'* ]] && \
@@ -769,7 +775,7 @@ fi
 
 # 20.5 Integrity check with JSON (corrupt file)
 echo "  Testing integrity check with JSON (corrupt file)..."
-"$ZXC_BIN" -z -k -f -C "$TEST_FILE_ARG"
+"$ZXC_BIN" -z -f -C "$TEST_FILE_ARG"
 # Corrupt a byte
 printf '\xff' | dd of="$TEST_FILE_XC_ARG" bs=1 seek=100 count=1 conv=notrunc 2>/dev/null
 set +e
@@ -788,7 +794,7 @@ fi
 # 20.6 Verify JSON is parseable (if jq is available)
 echo "  Checking JSON validity (if jq available)..."
 if command -v jq &> /dev/null; then
-    "$ZXC_BIN" -z -k -f -C "$TEST_FILE_ARG"
+    "$ZXC_BIN" -z -f -C "$TEST_FILE_ARG"
     JSON_OUT=$("$ZXC_BIN" -l -j "$TEST_FILE_XC_ARG")
     if echo "$JSON_OUT" | jq . > /dev/null 2>&1; then
         log_pass "JSON output is valid (verified with jq)"
@@ -884,7 +890,7 @@ case "$(uname -s 2>/dev/null)" in
         ln -s "$TEST_DIR/rec_links/d/real.txt" "$TEST_DIR/rec_links/to_file.txt"
         ln -s . "$TEST_DIR/rec_links/loop"
         ln -s /nonexistent "$TEST_DIR/rec_links/dangling"
-        REC_OUT=$("$ZXC_BIN" -r -k -3 "$TEST_DIR/rec_links" 2>&1); REC_RC=$?
+        REC_OUT=$("$ZXC_BIN" -r -3 "$TEST_DIR/rec_links" 2>&1); REC_RC=$?
         if [[ $REC_RC -eq 0 ]] && [[ -f "$TEST_DIR/rec_links/d/real.txt.zxc" ]] && \
            [[ ! -e "$TEST_DIR/rec_links/to_file.txt.zxc" ]] && \
            [[ ! -e "$TEST_DIR/rec_outside/outside.txt.zxc" ]] && \
@@ -896,13 +902,60 @@ case "$(uname -s 2>/dev/null)" in
         ;;
 esac
 
+# 22.4 A tree keeps its sources: "-d -r" takes the archives only, "-f" overwrites
+mkdir -p "$TEST_DIR/rec_keep/sub"
+cp "$TEST_FILE" "$TEST_DIR/rec_keep/a.txt"
+cp "$TEST_FILE" "$TEST_DIR/rec_keep/sub/b.txt"
+"$ZXC_BIN" -r -3 "$TEST_DIR/rec_keep"
+set +e
+REC_OUT=$("$ZXC_BIN" -d -r "$TEST_DIR/rec_keep" 2>&1); REC_RC=$?
+set -e
+if [[ $REC_RC -ne 0 ]] && [[ -f "$TEST_DIR/rec_keep/a.txt" ]] && \
+   [[ $(printf '%s\n' "$REC_OUT" | grep -c "Cannot determine output filename") -eq 0 ]]; then
+    log_pass "-d -r on a kept tree skips sources, refuses to overwrite without -f"
+else
+    log_fail "-d -r on a kept tree (rc=$REC_RC): $REC_OUT"
+fi
+printf 'stale' > "$TEST_DIR/rec_keep/a.txt"
+if "$ZXC_BIN" -d -r -f "$TEST_DIR/rec_keep" && \
+   cmp -s "$TEST_FILE" "$TEST_DIR/rec_keep/a.txt" && cmp -s "$TEST_FILE" "$TEST_DIR/rec_keep/sub/b.txt" && \
+   [[ -f "$TEST_DIR/rec_keep/a.txt.zxc" ]]; then
+    log_pass "-d -r -f on a kept tree restores every source"
+else
+    log_fail "-d -r -f on a kept tree failed"
+fi
+"$ZXC_BIN" -t -r "$TEST_DIR/rec_keep" > /dev/null
+if [[ $? -eq 0 ]]; then
+    log_pass "-t -r on a kept tree tests the archives only"
+else
+    log_fail "-t -r on a kept tree choked on a source file"
+fi
+
+# 22.5 A link given as the root is skipped like any other; "link/" names its target
+case "$(uname -s 2>/dev/null)" in
+    MINGW*|MSYS*|CYGWIN*) ;;
+    *)
+        mkdir -p "$TEST_DIR/rec_root/real"
+        cp "$TEST_FILE" "$TEST_DIR/rec_root/real/f.txt"
+        ln -s real "$TEST_DIR/rec_root/link"
+        REC_OUT=$("$ZXC_BIN" -r -3 "$TEST_DIR/rec_root/link" 2>&1); REC_RC=$?
+        if [[ $REC_RC -eq 0 ]] && [[ ! -e "$TEST_DIR/rec_root/real/f.txt.zxc" ]] && \
+           [[ "$REC_OUT" == *"is a link, ignored"* ]] && \
+           "$ZXC_BIN" -r -3 "$TEST_DIR/rec_root/link/" && [[ -f "$TEST_DIR/rec_root/real/f.txt.zxc" ]]; then
+            log_pass "Recursive root link skipped; trailing slash names the target"
+        else
+            log_fail "Recursive root link (rc=$REC_RC): $REC_OUT"
+        fi
+        ;;
+esac
+
 # 23. Block Size Tests (-B)
 echo "Testing Block Size (-B)..."
 
 # 23.1 Round-trip with different block sizes
 for BS in 4K 64K 512K 1M; do
     echo "  Testing block size -B $BS..."
-    "$ZXC_BIN" -3 -B "$BS" -c -k "$TEST_FILE_ARG" > "$TEST_DIR/test_bs_${BS}.zxc"
+    "$ZXC_BIN" -3 -B "$BS" -c "$TEST_FILE_ARG" > "$TEST_DIR/test_bs_${BS}.zxc"
     if [[ ! -s "$TEST_DIR/test_bs_${BS}.zxc" ]]; then
         log_fail "Block size $BS compression produced empty output"
     fi
@@ -917,7 +970,7 @@ done
 
 # 23.2 Test suffix formats (KB, M, MB)
 echo "  Testing block size suffix formats..."
-"$ZXC_BIN" -3 -B 128KB -c -k "$TEST_FILE_ARG" > "$TEST_DIR/test_bs_128KB.zxc"
+"$ZXC_BIN" -3 -B 128KB -c "$TEST_FILE_ARG" > "$TEST_DIR/test_bs_128KB.zxc"
 "$ZXC_BIN" -d -c "$TEST_DIR/test_bs_128KB.zxc" > "$TEST_DIR/test_bs_128KB.dec"
 if cmp -s "$TEST_FILE" "$TEST_DIR/test_bs_128KB.dec"; then
     log_pass "Block size suffix KB"
@@ -925,7 +978,7 @@ else
     log_fail "Block size suffix KB round-trip failed"
 fi
 
-"$ZXC_BIN" -3 -B 2MB -c -k "$TEST_FILE_ARG" > "$TEST_DIR/test_bs_2MB.zxc"
+"$ZXC_BIN" -3 -B 2MB -c "$TEST_FILE_ARG" > "$TEST_DIR/test_bs_2MB.zxc"
 "$ZXC_BIN" -d -c "$TEST_DIR/test_bs_2MB.zxc" > "$TEST_DIR/test_bs_2MB.dec"
 if cmp -s "$TEST_FILE" "$TEST_DIR/test_bs_2MB.dec"; then
     log_pass "Block size suffix MB"
@@ -986,8 +1039,8 @@ fi
 
 # 24.2 Seekable file must be larger than normal (SEK block overhead)
 echo "  Testing seekable overhead..."
-"$ZXC_BIN" -3 -c -k "$TEST_FILE_ARG" > "$TEST_DIR/normal.zxc"
-"$ZXC_BIN" -3 -S -c -k "$TEST_FILE_ARG" > "$TEST_DIR/seekable.zxc"
+"$ZXC_BIN" -3 -c "$TEST_FILE_ARG" > "$TEST_DIR/normal.zxc"
+"$ZXC_BIN" -3 -S -c "$TEST_FILE_ARG" > "$TEST_DIR/seekable.zxc"
 SIZE_NORMAL=$(wc -c < "$TEST_DIR/normal.zxc" | tr -d ' ')
 SIZE_SEEKABLE=$(wc -c < "$TEST_DIR/seekable.zxc" | tr -d ' ')
 if [[ "$SIZE_SEEKABLE" -gt "$SIZE_NORMAL" ]]; then
@@ -999,7 +1052,7 @@ fi
 
 # 24.3 Seekable with small block size (many blocks = larger seek table)
 echo "  Testing seekable with small blocks (-B 4K)..."
-"$ZXC_BIN" -3 -S -B 4K -c -k "$TEST_FILE_ARG" > "$TEST_DIR/seekable_4k.zxc"
+"$ZXC_BIN" -3 -S -B 4K -c "$TEST_FILE_ARG" > "$TEST_DIR/seekable_4k.zxc"
 "$ZXC_BIN" -d -c "$TEST_DIR/seekable_4k.zxc" > "$TEST_DIR/seekable_4k.dec"
 if cmp -s "$TEST_FILE" "$TEST_DIR/seekable_4k.dec"; then
     SIZE_4K=$(wc -c < "$TEST_DIR/seekable_4k.zxc" | tr -d ' ')
@@ -1015,7 +1068,7 @@ fi
 
 # 24.4 Seekable with checksum
 echo "  Testing seekable + checksum (-S -C)..."
-"$ZXC_BIN" -3 -S -C -c -k "$TEST_FILE_ARG" > "$TEST_DIR/seekable_chk.zxc"
+"$ZXC_BIN" -3 -S -C -c "$TEST_FILE_ARG" > "$TEST_DIR/seekable_chk.zxc"
 "$ZXC_BIN" -d -c "$TEST_DIR/seekable_chk.zxc" > "$TEST_DIR/seekable_chk.dec"
 if cmp -s "$TEST_FILE" "$TEST_DIR/seekable_chk.dec"; then
     log_pass "Seekable + checksum (-S -C)"
@@ -1025,7 +1078,7 @@ fi
 
 # 24.5 Seekable with multi-threading
 echo "  Testing seekable + threads (-S -T2)..."
-"$ZXC_BIN" -3 -S -T2 -c -k "$TEST_FILE_ARG" > "$TEST_DIR/seekable_mt.zxc"
+"$ZXC_BIN" -3 -S -T2 -c "$TEST_FILE_ARG" > "$TEST_DIR/seekable_mt.zxc"
 "$ZXC_BIN" -d -c "$TEST_DIR/seekable_mt.zxc" > "$TEST_DIR/seekable_mt.dec"
 if cmp -s "$TEST_FILE" "$TEST_DIR/seekable_mt.dec"; then
     log_pass "Seekable + multi-threading (-S -T2)"
@@ -1037,7 +1090,7 @@ fi
 echo "  Testing seekable across all levels..."
 SEEK_ALL_OK=1
 for LEVEL in 1 2 3 4 5 6 7; do
-    "$ZXC_BIN" -$LEVEL -S -c -k "$TEST_FILE_ARG" > "$TEST_DIR/seekable_lvl${LEVEL}.zxc"
+    "$ZXC_BIN" -$LEVEL -S -c "$TEST_FILE_ARG" > "$TEST_DIR/seekable_lvl${LEVEL}.zxc"
     "$ZXC_BIN" -d -c "$TEST_DIR/seekable_lvl${LEVEL}.zxc" > "$TEST_DIR/seekable_lvl${LEVEL}.dec"
     if ! cmp -s "$TEST_FILE" "$TEST_DIR/seekable_lvl${LEVEL}.dec"; then
         SEEK_ALL_OK=0
@@ -1058,7 +1111,7 @@ fi
 
 # 24.8 Seekable + no-checksum
 echo "  Testing seekable + no-checksum (-S -N)..."
-"$ZXC_BIN" -3 -S -N -c -k "$TEST_FILE_ARG" > "$TEST_DIR/seekable_nochk.zxc"
+"$ZXC_BIN" -3 -S -N -c "$TEST_FILE_ARG" > "$TEST_DIR/seekable_nochk.zxc"
 "$ZXC_BIN" -d -c "$TEST_DIR/seekable_nochk.zxc" > "$TEST_DIR/seekable_nochk.dec"
 if cmp -s "$TEST_FILE" "$TEST_DIR/seekable_nochk.dec"; then
     log_pass "Seekable + no-checksum (-S -N)"
@@ -1068,7 +1121,7 @@ fi
 
 # 24.9 List command on seekable archive
 echo "  Testing list command on seekable archive..."
-"$ZXC_BIN" -3 -S -C -k -f "$TEST_FILE_ARG"
+"$ZXC_BIN" -3 -S -C -f "$TEST_FILE_ARG"
 OUT=$("$ZXC_BIN" -l "$TEST_FILE_XC_ARG")
 if [[ "$OUT" == *"Compressed"* ]] && [[ "$OUT" == *"Uncompressed"* ]]; then
     log_pass "List command on seekable archive"
@@ -1094,7 +1147,7 @@ log_pass "Dictionary trained via --train"
 
 # 25.2 Round-trip with dictionary
 echo "  Testing dict round-trip..."
-"$ZXC_BIN" -3 -D "$DICT_FILE" -c -k "$TEST_FILE_ARG" > "$TEST_DIR/test_dict.zxc"
+"$ZXC_BIN" -3 -D "$DICT_FILE" -c "$TEST_FILE_ARG" > "$TEST_DIR/test_dict.zxc"
 if [[ ! -s "$TEST_DIR/test_dict.zxc" ]]; then
     log_fail "Dict compression failed"
 fi
@@ -1116,7 +1169,7 @@ fi
 
 # 25.4 List without dict shows dash
 echo "  Testing list without dict shows dash..."
-"$ZXC_BIN" -3 -c -k "$TEST_FILE_ARG" > "$TEST_DIR/test_nodict2.zxc"
+"$ZXC_BIN" -3 -c "$TEST_FILE_ARG" > "$TEST_DIR/test_nodict2.zxc"
 OUT=$("$ZXC_BIN" -l "$TEST_DIR/test_nodict2.zxc")
 if [[ "$OUT" == *"Dict ID"* ]] && [[ "$OUT" == *" -  "* ]]; then
     log_pass "List without dict shows dash"
@@ -1147,7 +1200,7 @@ fi
 
 # 25.7 Dict with seekable
 echo "  Testing dict + seekable (-D -S)..."
-"$ZXC_BIN" -3 -D "$DICT_FILE" -S -c -k "$TEST_FILE_ARG" > "$TEST_DIR/test_dict_seek.zxc"
+"$ZXC_BIN" -3 -D "$DICT_FILE" -S -c "$TEST_FILE_ARG" > "$TEST_DIR/test_dict_seek.zxc"
 "$ZXC_BIN" -d -D "$DICT_FILE" -c "$TEST_DIR/test_dict_seek.zxc" > "$TEST_DIR/test_dict_seek.dec"
 if cmp -s "$TEST_FILE" "$TEST_DIR/test_dict_seek.dec"; then
     log_pass "Dict + seekable (-D -S)"
@@ -1159,7 +1212,7 @@ fi
 echo "  Testing dict across all levels..."
 DICT_ALL_OK=1
 for LEVEL in 1 2 3 4 5 6 7; do
-    "$ZXC_BIN" -$LEVEL -D "$DICT_FILE" -c -k "$TEST_FILE_ARG" > "$TEST_DIR/test_dict_lvl${LEVEL}.zxc"
+    "$ZXC_BIN" -$LEVEL -D "$DICT_FILE" -c "$TEST_FILE_ARG" > "$TEST_DIR/test_dict_lvl${LEVEL}.zxc"
     "$ZXC_BIN" -d -D "$DICT_FILE" -c "$TEST_DIR/test_dict_lvl${LEVEL}.zxc" > "$TEST_DIR/test_dict_lvl${LEVEL}.dec"
     if ! cmp -s "$TEST_FILE" "$TEST_DIR/test_dict_lvl${LEVEL}.dec"; then
         DICT_ALL_OK=0
@@ -1229,7 +1282,7 @@ esac
 # 25.11 -D is mandatory on decompression: no auto-lookup, even if the .zxd sits
 # right next to the archive.
 echo "  Testing -D is mandatory (no auto-lookup)..."
-"$ZXC_BIN" -3 -D "$AUTO_DIR/$ZXD_NAME" -B 4K -c -k "$TEST_FILE_ARG" > "$AUTO_DIR/payload.zxc"
+"$ZXC_BIN" -3 -D "$AUTO_DIR/$ZXD_NAME" -B 4K -c "$TEST_FILE_ARG" > "$AUTO_DIR/payload.zxc"
 set +e
 "$ZXC_BIN" -d -c "$AUTO_DIR/payload.zxc" > /dev/null 2>&1   # .zxd present, but no -D
 RET=$?
@@ -1246,6 +1299,29 @@ else
     log_fail "Decompress with -D failed to recreate original"
 fi
 
+# 25.12 A dictionary whose ID is 0 is an ordinary one: the header flag marks it.
+echo "  Testing a dictionary of ID 0..."
+ZERO_ZXD="$TEST_DIR/zero.zxd"
+{
+    printf '\xc7\xd1\xb0\x9c\x02\x00\x1b\x00\x00\x00\x00\x00\x00\x00\xba\xea'
+    printf 'zxc-dict-id-zero-3707268039'
+    for _ in $(seq 128); do printf '\x88'; done
+} > "$ZERO_ZXD"
+"$ZXC_BIN" -3 -D "$ZERO_ZXD" -c "$TEST_FILE_ARG" > "$TEST_DIR/zero.zxc"
+ZERO_LIST=$("$ZXC_BIN" -l -v "$TEST_DIR/zero.zxc")
+ZERO_JSON=$("$ZXC_BIN" -l -j "$TEST_DIR/zero.zxc")
+set +e
+"$ZXC_BIN" -d -c "$TEST_DIR/zero.zxc" > /dev/null 2>&1
+RET=$?
+set -e
+"$ZXC_BIN" -d -D "$ZERO_ZXD" -c "$TEST_DIR/zero.zxc" > "$TEST_DIR/zero.dec"
+if [[ "$ZERO_LIST" == *"0x00000000"* && "$ZERO_JSON" == *'"0x00000000"'* && $RET -ne 0 ]] &&
+   cmp -s "$TEST_FILE" "$TEST_DIR/zero.dec"; then
+    log_pass "Dictionary of ID 0: listed, required, round trip"
+else
+    log_fail "Dictionary of ID 0 mishandled (no -D exit $RET): $ZERO_LIST"
+fi
+
 # 26. unzxc and zxccat Aliases (argv[0]-based mode detection)
 echo "Testing unzxc and zxccat aliases..."
 
@@ -1257,7 +1333,7 @@ UNZXC_BIN="$TEST_DIR/unzxc"
 
 if ln -sf "$ZXC_ABS" "$UNZXC_BIN" 2>/dev/null && [[ -L "$UNZXC_BIN" ]]; then
     # A known archive to decode through the alias.
-    "$ZXC_BIN" -z -c -k "$TEST_FILE_ARG" > "$TEST_DIR/alias.zxc"
+    "$ZXC_BIN" -z -c "$TEST_FILE_ARG" > "$TEST_DIR/alias.zxc"
 
     # 26.1 unzxc with no mode flag must decompress (equivalent to zxc -d).
     if "$UNZXC_BIN" -c "$TEST_DIR/alias.zxc" > "$TEST_DIR/alias.dec" 2>/dev/null \
@@ -1318,8 +1394,20 @@ else
     echo "  [SKIP] symlinks unsupported here, skipping unzxc and zxccat alias tests"
 fi
 
+# 26.4 stdin named twice: its buffer must outlive the first operand (musl)
+for STDIN_ARGS in "-dc - -" "-t - -" "-dcf - -"; do
+    set +e
+    STDIN_ERR=$(printf '0123456789abcdefX' | "$ZXC_BIN" $STDIN_ARGS 2>&1 >/dev/null)
+    STDIN_RC=$?
+    set -e
+    if [[ $STDIN_RC -ge 128 ]]; then
+        log_fail "zxc $STDIN_ARGS died on signal (rc=$STDIN_RC): $STDIN_ERR"
+    fi
+done
+log_pass "stdin named twice survives a failing first operand"
+
 # 26.4 -c appends to a >> redirect
-"$ZXC_BIN" -z -c -k "$TEST_FILE_ARG" > "$TEST_DIR/append.zxc"
+"$ZXC_BIN" -z -c "$TEST_FILE_ARG" > "$TEST_DIR/append.zxc"
 printf 'kept line\n' > "$TEST_DIR/append_out"
 "$ZXC_BIN" -d -c "$TEST_DIR/append.zxc" >> "$TEST_DIR/append_out"
 { printf 'kept line\n'; cat "$TEST_FILE"; } > "$TEST_DIR/append_expected"
@@ -1336,7 +1424,7 @@ case "$(uname -s 2>/dev/null)" in
     MINGW*|MSYS*|CYGWIN*) echo "  [SKIP] zxcless is not installed on Windows" ;;
     *)
         if command -v less >/dev/null 2>&1; then
-            "$ZXC_BIN" -z -c -k "$TEST_FILE_ARG" > "$TEST_DIR/less.zxc"
+            "$ZXC_BIN" -z -c "$TEST_FILE_ARG" > "$TEST_DIR/less.zxc"
             printf 'plain text\n' > "$TEST_DIR/less_plain.txt"
             { cat "$TEST_FILE"; cat "$TEST_DIR/less_plain.txt"; } > "$TEST_DIR/less_expected"
             set +e
@@ -1393,7 +1481,7 @@ case "$(uname -s 2>/dev/null)" in
                 printf 'sample %s: connection to database lost, retrying\n' "$n" > "$TEST_DIR/less_dict/s$n"
             done
             "$ZXC_BIN" --train -q -o "$TEST_DIR/less_dict/d.zxd" "$TEST_DIR/less_dict"/s* > /dev/null 2>&1
-            "$ZXC_BIN" -z -c -k -D "$TEST_DIR/less_dict/d.zxd" "$TEST_FILE_ARG" > "$TEST_DIR/less_dict/a.zxc"
+            "$ZXC_BIN" -z -c -D "$TEST_DIR/less_dict/d.zxd" "$TEST_FILE_ARG" > "$TEST_DIR/less_dict/a.zxc"
             set +e
             ZXC="$ZXC_ABS" sh "$ZXCLESS" --dict="$TEST_DIR/less_dict/d.zxd" "$TEST_DIR/less_dict/a.zxc" \
                 > "$TEST_DIR/less_dict_out" 2>/dev/null < /dev/null
@@ -1429,7 +1517,7 @@ case "$(uname -s 2>/dev/null)" in
     *)
         zxcgrep() { ZXC="$ZXC_ABS" sh "$ZXCGREP" "$@"; }
         printf 'alpha\nERROR one\nbeta\n' > "$TEST_DIR/grep.log"
-        "$ZXC_BIN" -z -c -k "$TEST_DIR/grep.log" > "$TEST_DIR/grep.log.zxc"
+        "$ZXC_BIN" -z -c "$TEST_DIR/grep.log" > "$TEST_DIR/grep.log.zxc"
         printf "ERROR it's\n" > "$TEST_DIR/grep it's.txt"
         printf '%s:ERROR one\n%s:ERROR it'"'"'s\n' "$TEST_DIR/grep.log.zxc" \
             "$TEST_DIR/grep it's.txt" > "$TEST_DIR/grep_expected"
@@ -1487,7 +1575,7 @@ case "$(uname -s 2>/dev/null)" in
         # --dict supplies the dictionary; without it the archive is an error
         "$ZXC_BIN" --train -q -o "$TEST_DIR/grep_d.zxd" "$TEST_DIR/grep.log" "$TEST_DIR/grep it's.txt" \
             "$TEST_DIR/grep.log" "$TEST_DIR/grep it's.txt" "$TEST_DIR/grep.log" > /dev/null 2>&1
-        "$ZXC_BIN" -z -c -k -D "$TEST_DIR/grep_d.zxd" "$TEST_DIR/grep.log" > "$TEST_DIR/grep_dict.zxc"
+        "$ZXC_BIN" -z -c -D "$TEST_DIR/grep_d.zxd" "$TEST_DIR/grep.log" > "$TEST_DIR/grep_dict.zxc"
         set +e
         zxcgrep --dict "$TEST_DIR/grep_d.zxd" ERROR "$TEST_DIR/grep_dict.zxc" > "$TEST_DIR/grep_dict_out" 2>/dev/null
         GREP_DICT_RC=$?
@@ -1502,7 +1590,7 @@ case "$(uname -s 2>/dev/null)" in
         fi
 
         # grep stopping early is no error, even with SIGPIPE ignored (CI); -q stops at a match
-        "$ZXC_BIN" -z -c -k "$TEST_FILE_ARG" > "$TEST_DIR/grep_big.zxc"
+        "$ZXC_BIN" -z -c "$TEST_FILE_ARG" > "$TEST_DIR/grep_big.zxc"
         set +e
         zxcgrep -l Lorem "$TEST_DIR/grep_big.zxc" > /dev/null 2> "$TEST_DIR/grep_l_err"
         GREP_EARLY_RC=$?
@@ -1542,8 +1630,8 @@ for n in 1 2 3; do
 done
 
 # 27.1 Cross-platform: the shell expands the glob; -m must compress every file to
-#      <name>.zxc (keeping inputs with -k). Then verify one round-trip is valid.
-"$ZXC_BIN" -k -m "$MGLOB_DIR"/part_*.txt >/dev/null 2>&1 || true
+#      <name>.zxc (inputs are kept). Then verify one round-trip is valid.
+"$ZXC_BIN" -m "$MGLOB_DIR"/part_*.txt >/dev/null 2>&1 || true
 if [[ -f "$MGLOB_DIR/part_1.txt.zxc" ]] && [[ -f "$MGLOB_DIR/part_2.txt.zxc" ]] \
    && [[ -f "$MGLOB_DIR/part_3.txt.zxc" ]]; then
     if "$ZXC_BIN" -d -c "$MGLOB_DIR/part_2.txt.zxc" 2>/dev/null | cmp -s - "$MGLOB_DIR/part_2.txt"; then
@@ -1650,22 +1738,65 @@ else
     log_fail "-o with -m should be rejected"
 fi
 
-# 29. Default Input Deletion (gzip-like behavior)
-echo "Testing Default Input Deletion..."
+# 29. Input removal (--rm)
+echo "Testing Input Removal (--rm)..."
 cp "$TEST_FILE" "$TEST_DIR/del_me.txt"
-"$ZXC_BIN" -f "$TEST_DIR/del_me.txt"
+"$ZXC_BIN" -f --rm "$TEST_DIR/del_me.txt"
 if [[ ! -f "$TEST_DIR/del_me.txt" ]] && [[ -f "$TEST_DIR/del_me.txt.zxc" ]]; then
-    log_pass "Compression deletes input by default"
+    log_pass "Compression with --rm deletes the input"
 else
-    log_fail "Compression without -k should delete the input"
+    log_fail "Compression with --rm should delete the input"
 fi
-"$ZXC_BIN" -d -f "$TEST_DIR/del_me.txt.zxc"
+"$ZXC_BIN" -d -f --rm "$TEST_DIR/del_me.txt.zxc"
 if [[ -f "$TEST_DIR/del_me.txt" ]] && [[ ! -f "$TEST_DIR/del_me.txt.zxc" ]] \
    && cmp -s "$TEST_FILE" "$TEST_DIR/del_me.txt"; then
-    log_pass "Decompression deletes archive by default"
+    log_pass "Decompression with --rm deletes the archive"
 else
-    log_fail "Decompression without -k should delete the archive and restore the file"
+    log_fail "Decompression with --rm should delete the archive and restore the file"
 fi
+
+# 29.1 --rm is ignored when the output is not the derived name: -c, -o, a
+#      positional OUTPUT-FILE; -k wins over --rm
+"$ZXC_BIN" -c --rm "$TEST_DIR/del_me.txt" > "$TEST_DIR/del_me_c.zxc"
+RM_C=$?; [[ -f "$TEST_DIR/del_me.txt" ]]; RM_C_KEPT=$?
+"$ZXC_BIN" -f -o "$TEST_DIR/del_me_o.zxc" --rm "$TEST_DIR/del_me.txt"
+RM_O=$?; [[ -f "$TEST_DIR/del_me.txt" ]]; RM_O_KEPT=$?
+"$ZXC_BIN" -f --rm "$TEST_DIR/del_me.txt" "$TEST_DIR/del_me_pos.zxc"
+RM_P=$?; [[ -f "$TEST_DIR/del_me.txt" ]]; RM_P_KEPT=$?
+"$ZXC_BIN" -f -k --rm "$TEST_DIR/del_me.txt"
+RM_K=$?; [[ -f "$TEST_DIR/del_me.txt" ]]; RM_K_KEPT=$?
+if [[ $RM_C -eq 0 && $RM_C_KEPT -eq 0 && $RM_O -eq 0 && $RM_O_KEPT -eq 0 && \
+      $RM_P -eq 0 && $RM_P_KEPT -eq 0 && $RM_K -eq 0 && $RM_K_KEPT -eq 0 ]] && \
+   cmp -s "$TEST_DIR/del_me_c.zxc" "$TEST_DIR/del_me.txt.zxc"; then
+    log_pass "--rm ignored with -c, -o, OUTPUT-FILE and -k"
+else
+    log_fail "--rm removed the input with -c ($RM_C_KEPT), -o ($RM_O_KEPT), OUTPUT-FILE ($RM_P_KEPT) or -k ($RM_K_KEPT)"
+fi
+
+# 29.2 --rm on -t and -l leaves the archive alone
+"$ZXC_BIN" -t --rm "$TEST_DIR/del_me.txt.zxc" > /dev/null
+"$ZXC_BIN" -l --rm "$TEST_DIR/del_me.txt.zxc" > /dev/null
+if [[ -f "$TEST_DIR/del_me.txt.zxc" ]]; then
+    log_pass "--rm ignored with -t and -l"
+else
+    log_fail "--rm removed the archive under -t or -l"
+fi
+
+# 29.3 --rm keeps the input when the output is a device
+case "$(uname -s 2>/dev/null)" in
+    MINGW*|MSYS*|CYGWIN*) echo "  [SKIP] --rm to a device: POSIX only" ;;
+    *)
+        echo "kept" > "$TEST_DIR/rm_dev.txt"
+        ln -s /dev/null "$TEST_DIR/rm_dev.txt.zxc"
+        "$ZXC_BIN" -f --rm "$TEST_DIR/rm_dev.txt"
+        if [[ -f "$TEST_DIR/rm_dev.txt" && -L "$TEST_DIR/rm_dev.txt.zxc" ]]; then
+            log_pass "--rm keeps the input when the output is a device"
+        else
+            log_fail "--rm removed the input after writing it to a device"
+        fi
+        rm -f "$TEST_DIR/rm_dev.txt" "$TEST_DIR/rm_dev.txt.zxc"
+        ;;
+esac
 
 # 30. Long Options and Option Parsing
 echo "Testing Long Options and Parsing..."
@@ -1794,7 +1925,7 @@ fi
 #     inherit its ENOSPC semantics (writes succeed), so require real Linux.
 if [[ "$(uname -s 2>/dev/null)" == "Linux" ]] && [[ -w /dev/full ]]; then
     set +e
-    "$ZXC_BIN" -c -k -f "$TEST_FILE_ARG" > /dev/full 2>/dev/null
+    "$ZXC_BIN" -c -f "$TEST_FILE_ARG" > /dev/full 2>/dev/null
     RET=$?
     set -e
     if [[ $RET -ne 0 ]]; then
@@ -1810,7 +1941,7 @@ fi
 echo "Testing Progress Display (--progress)..."
 
 # 34.1 --progress=always emits updates on a non-tty stderr (file input, known size)
-"$ZXC_BIN" --progress=always -f -k -c "$TEST_FILE_ARG" > /dev/null 2> "$TEST_DIR/prog1.err"
+"$ZXC_BIN" --progress=always -f -c "$TEST_FILE_ARG" > /dev/null 2> "$TEST_DIR/prog1.err"
 if grep -q "Compressing \[" "$TEST_DIR/prog1.err" && grep -q "MB/s" "$TEST_DIR/prog1.err"; then
     log_pass "--progress=always emits updates off-tty"
 else
@@ -1826,8 +1957,8 @@ else
 fi
 
 # 34.3 --progress=never and auto off-tty stay silent
-"$ZXC_BIN" --progress=never -f -k -c "$TEST_FILE_ARG" > /dev/null 2> "$TEST_DIR/prog3.err"
-"$ZXC_BIN" -f -k -c "$TEST_FILE_ARG" > /dev/null 2> "$TEST_DIR/prog4.err"
+"$ZXC_BIN" --progress=never -f -c "$TEST_FILE_ARG" > /dev/null 2> "$TEST_DIR/prog3.err"
+"$ZXC_BIN" -f -c "$TEST_FILE_ARG" > /dev/null 2> "$TEST_DIR/prog4.err"
 if [[ ! -s "$TEST_DIR/prog3.err" ]] && [[ ! -s "$TEST_DIR/prog4.err" ]]; then
     log_pass "--progress=never and auto off-tty are silent"
 else
@@ -1847,7 +1978,7 @@ fi
 
 # 34.5 -t with --progress=always labels the operation "Testing"
 set +e
-"$ZXC_BIN" -z -k -f "$TEST_FILE_ARG" 2> "$TEST_DIR/prog5z.err"
+"$ZXC_BIN" -z -f "$TEST_FILE_ARG" 2> "$TEST_DIR/prog5z.err"
 ZRET=$?
 set -e
 if [[ $ZRET -ne 0 ]]; then
@@ -1873,8 +2004,8 @@ fi
 echo "Testing containers..."
 
 # 35.1 Two archives back to back decode as one stream, from a file and from stdin
-"$ZXC_BIN" -3 -c -k "$TEST_FILE_ARG" > "$TEST_DIR/cat_a.zxc"
-"$ZXC_BIN" -1 -N -S -c -k "$TEST_FILE_ARG" > "$TEST_DIR/cat_b.zxc"
+"$ZXC_BIN" -3 -c "$TEST_FILE_ARG" > "$TEST_DIR/cat_a.zxc"
+"$ZXC_BIN" -1 -N -S -c "$TEST_FILE_ARG" > "$TEST_DIR/cat_b.zxc"
 cat "$TEST_DIR/cat_a.zxc" "$TEST_DIR/cat_b.zxc" > "$TEST_DIR/cat.zxc"
 cat "$TEST_FILE" "$TEST_FILE" > "$TEST_DIR/cat.expected"
 "$ZXC_BIN" -d -c "$TEST_DIR/cat.zxc" > "$TEST_DIR/cat.dec"
@@ -1917,7 +2048,7 @@ else
 fi
 
 # 35.2c Block sizes that differ between frames: listed by -v, an array in JSON
-"$ZXC_BIN" -B 256K -c -k "$TEST_FILE_ARG" > "$TEST_DIR/cat_c.zxc"
+"$ZXC_BIN" -B 256K -c "$TEST_FILE_ARG" > "$TEST_DIR/cat_c.zxc"
 cat "$TEST_DIR/cat_a.zxc" "$TEST_DIR/cat_c.zxc" > "$TEST_DIR/cat_bs.zxc"
 VOUT=$("$ZXC_BIN" -l -v "$TEST_DIR/cat_bs.zxc")
 JSON_OUT=$("$ZXC_BIN" -l -j "$TEST_DIR/cat_bs.zxc")
@@ -1949,7 +2080,7 @@ for w in z d l list t test b; do
     printf 'file named %s\n' "$w" > "$WORD_DIR/$w"
     cp "$WORD_DIR/$w" "$WORD_DIR/$w.orig"
     set +e
-    (cd "$WORD_DIR" && "$ZXC_ABS" "$w" && "$ZXC_ABS" -d -- "$w.zxc") > /dev/null 2>&1
+    (cd "$WORD_DIR" && "$ZXC_ABS" --rm "$w" && "$ZXC_ABS" -d -- "$w.zxc") > /dev/null 2>&1
     RET=$?
     set -e
     if [[ $RET -ne 0 ]] || ! cmp -s "$WORD_DIR/$w.orig" "$WORD_DIR/$w"; then
@@ -1961,7 +2092,7 @@ log_pass "Files named like modes compress and decompress"
 # 37. -dcf passes through input that is not an archive
 echo "Testing -dcf pass-through..."
 printf 'plain text, not an archive\n' > "$TEST_DIR/pass_plain.txt"
-"$ZXC_BIN" -z -c -k "$TEST_FILE_ARG" > "$TEST_DIR/pass.zxc"
+"$ZXC_BIN" -z -c "$TEST_FILE_ARG" > "$TEST_DIR/pass.zxc"
 
 # 37.1 Plain input, from a file or stdin, comes out as is; without -f it is refused
 set +e
@@ -2030,9 +2161,9 @@ touch -t 202001011200 "$META"
 WANT=$(file_attrs "$META")
 
 # 38.1 Round trip: the archive, then the restored file, carry the original's
-"$ZXC_BIN" -q "$META"
+"$ZXC_BIN" -q --rm "$META"
 GOT_XC=$(file_attrs "$META.zxc")
-"$ZXC_BIN" -d -q "$META.zxc"
+"$ZXC_BIN" -d -q --rm "$META.zxc"
 GOT_DEC=$(file_attrs "$META")
 if [[ "$GOT_XC" == "$WANT" && "$GOT_DEC" == "$WANT" ]]; then
     log_pass "Mode and mtime survive compression and decompression"
@@ -2043,7 +2174,7 @@ fi
 # 38.2 -f onto an existing, wider file still yields the input's mode
 printf 'old\n' > "$META.zxc"
 chmod 644 "$META.zxc"
-"$ZXC_BIN" -q -k -f "$META"
+"$ZXC_BIN" -q -f "$META"
 GOT=$(file_attrs "$META.zxc")
 if [[ "$GOT" == "$WANT" ]]; then
     log_pass "-f overwrite takes the input's mode and mtime"
@@ -2053,7 +2184,7 @@ fi
 rm -f "$META.zxc"
 
 # 38.3 --no-preserve leaves the output's mtime current
-"$ZXC_BIN" -q -k --no-preserve "$META"
+"$ZXC_BIN" -q --no-preserve "$META"
 GOT=$(file_attrs "$META.zxc")
 if [[ "${GOT##* }" != "${WANT##* }" ]]; then
     log_pass "--no-preserve keeps a fresh mtime"
@@ -2073,17 +2204,17 @@ touch -t 202001011200 "$META_DIR/a"
 touch -t 201806150930 "$META_DIR/sub/b"
 WANT_A=$(file_attrs "$META_DIR/a")
 WANT_B=$(file_attrs "$META_DIR/sub/b")
-"$ZXC_BIN" -q -m "$META_DIR/a" "$META_DIR/sub/b"
+"$ZXC_BIN" -q --rm -m "$META_DIR/a" "$META_DIR/sub/b"
 GOT_A=$(file_attrs "$META_DIR/a.zxc")
 GOT_B=$(file_attrs "$META_DIR/sub/b.zxc")
-"$ZXC_BIN" -d -q -r "$META_DIR"
+"$ZXC_BIN" -d -q --rm -r "$META_DIR"
 GOT_DEC="$(file_attrs "$META_DIR/a") $(file_attrs "$META_DIR/sub/b")"
 if [[ "$GOT_A $GOT_B" == "$WANT_A $WANT_B" && "$GOT_DEC" == "$WANT_A $WANT_B" ]]; then
     log_pass "-m and -r keep each file's mode and mtime"
 else
     log_fail "-m/-r metadata: want '$WANT_A $WANT_B', archives '$GOT_A $GOT_B', restored '$GOT_DEC'"
 fi
-"$ZXC_BIN" -q -r -k --no-preserve "$META_DIR"
+"$ZXC_BIN" -q -r --no-preserve "$META_DIR"
 GOT_A=$(file_attrs "$META_DIR/a.zxc")
 GOT_B=$(file_attrs "$META_DIR/sub/b.zxc")
 if [[ "${GOT_A##* }" != "${WANT_A##* }" && "${GOT_B##* }" != "${WANT_B##* }" ]]; then
@@ -2100,8 +2231,8 @@ else
     head -c 50000 "$TEST_FILE" > "$META_RO"
     chmod 444 "$META_RO"
     set +e
-    "$ZXC_BIN" -q -k "$META_RO" && "$ZXC_BIN" -q -k -f "$META_RO" &&
-        "$ZXC_BIN" -q -d -k -f "$META_RO.zxc"
+    "$ZXC_BIN" -q "$META_RO" && "$ZXC_BIN" -q -f "$META_RO" &&
+        "$ZXC_BIN" -q -d -f "$META_RO.zxc"
     RC=$?
     set -e
     GOT="$(file_attrs "$META_RO") $(file_attrs "$META_RO.zxc")"
@@ -2117,9 +2248,9 @@ else
     cp "$META_LN" "$META_LN.orig"
     ln -s "$TEST_DIR/meta_victim" "$META_LN.zxc"
     set +e
-    "$ZXC_BIN" -q -k "$META_LN" 2>/dev/null
+    "$ZXC_BIN" -q "$META_LN" 2>/dev/null
     RC_NOF=$?
-    "$ZXC_BIN" -q -k -f "$META_LN"
+    "$ZXC_BIN" -q -f "$META_LN"
     RC_F=$?
     set -e
     if [[ $RC_NOF -ne 0 && $RC_F -eq 0 && ! -e "$TEST_DIR/meta_victim" && ! -L "$META_LN.zxc" ]]; then
@@ -2147,13 +2278,102 @@ else
     cp "$META_LN.orig" "$META_LN"
     rm -f "$META_LN.zxc"
     ln "$META_LN" "$META_LN.zxc"  # output hard-linked to the input
-    "$ZXC_BIN" -q -k -f "$META_LN"
+    "$ZXC_BIN" -q -f "$META_LN"
     if cmp -s "$META_LN" "$META_LN.orig" && "$ZXC_BIN" -dc "$META_LN.zxc" | cmp -s - "$META_LN.orig"; then
         log_pass "An output hard-linked to the input does not overwrite it"
     else
         log_fail "Compressing onto a hard link to the input overwrote it"
     fi
 fi
+
+# 39. --favor-decode-speed: an encoder policy. Lines drawn pseudo-randomly from 97
+# share a prefix: matches of about 100 bytes at offsets past 32, the escapes
+# the split re-emits inline.
+echo "Testing --favor-decode-speed..."
+PDS="$TEST_DIR/pds.txt"
+awk 'BEGIN { s = 1; for (i = 0; i < 4000; i++) { s = (s * 75 + 74) % 65537
+    printf "the quick brown fox jumps over the lazy dog, line %d\n", s % 97 } }' > "$PDS"
+"$ZXC_BIN" -3 -c "$PDS" > "$TEST_DIR/pds_off.zxc"
+"$ZXC_BIN" -3 --favor-decode-speed -c "$PDS" > "$TEST_DIR/pds_on.zxc"
+"$ZXC_BIN" -d -c "$TEST_DIR/pds_on.zxc" > "$TEST_DIR/pds_on.dec"
+if cmp -s "$PDS" "$TEST_DIR/pds_on.dec"; then
+    log_pass "--favor-decode-speed round trip"
+else
+    log_fail "--favor-decode-speed round-trip failed"
+fi
+# 39.1 The level 3 archive differs
+if ! cmp -s "$TEST_DIR/pds_off.zxc" "$TEST_DIR/pds_on.zxc"; then
+    log_pass "--favor-decode-speed changes the level 3 archive"
+else
+    log_fail "--favor-decode-speed left the level 3 archive unchanged"
+fi
+# 39.2 Levels 1-2 (PAK) never split
+"$ZXC_BIN" -1 -c "$PDS" > "$TEST_DIR/pds_off1.zxc"
+"$ZXC_BIN" -1 --favor-decode-speed -c "$PDS" > "$TEST_DIR/pds_on1.zxc" 2>/dev/null
+if cmp -s "$TEST_DIR/pds_off1.zxc" "$TEST_DIR/pds_on1.zxc"; then
+    log_pass "--favor-decode-speed has no effect at level 1"
+else
+    log_fail "--favor-decode-speed changed the level 1 archive"
+fi
+# 39.3 Benchmark mode reports it, with the budget the library applies
+BJ=$("$ZXC_BIN" -b1 -j --favor-decode-speed "$TEST_FILE_ARG" 2>/dev/null)
+if echo "$BJ" | grep -q '"favor_decode_speed": true' && echo "$BJ" | grep -q '"split_budget_pct": 25,'; then
+    log_pass "-b -j reports favor_decode_speed and the default budget"
+else
+    log_fail "-b -j does not report favor_decode_speed with budget 25"
+fi
+# 39.3.0 ...and off at levels 1-2, where nothing applies
+BJ=$("$ZXC_BIN" -1 -b1 -j --favor-decode-speed "$TEST_FILE_ARG" 2>/dev/null)
+if echo "$BJ" | grep -q '"favor_decode_speed": false' && echo "$BJ" | grep -q '"split_budget_pct": 0,'; then
+    log_pass "-b -j reports favor_decode_speed off at level 1"
+else
+    log_fail "-b -j reports a budget at level 1"
+fi
+# 39.3.1 Levels 1-2 warn that the option does nothing there
+if "$ZXC_BIN" -1 --favor-decode-speed -c "$PDS" 2>&1 >/dev/null | grep -q "no effect at levels 1 and 2"; then
+    log_pass "--favor-decode-speed warns at level 1"
+else
+    log_fail "--favor-decode-speed silent at level 1"
+fi
+# 39.4 =PCT widens the budget: a different archive that still decodes
+"$ZXC_BIN" -3 --favor-decode-speed=100 -c "$PDS" > "$TEST_DIR/pds_on100.zxc"
+"$ZXC_BIN" -d -c "$TEST_DIR/pds_on100.zxc" > "$TEST_DIR/pds_on100.dec"
+if cmp -s "$PDS" "$TEST_DIR/pds_on100.dec" && ! cmp -s "$TEST_DIR/pds_on.zxc" "$TEST_DIR/pds_on100.zxc"; then
+    log_pass "--favor-decode-speed=100 round trip, differs from the default budget"
+else
+    log_fail "--favor-decode-speed=100 round trip or budget ignored"
+fi
+# 39.4.1 The budget may also come as the next argument, all digits only
+"$ZXC_BIN" -3 --favor-decode-speed 100 -c "$PDS" > "$TEST_DIR/pds_sep100.zxc"
+if cmp -s "$TEST_DIR/pds_on100.zxc" "$TEST_DIR/pds_sep100.zxc"; then
+    log_pass "--favor-decode-speed 100 reads the separate budget"
+else
+    log_fail "--favor-decode-speed 100 did not read the separate budget"
+fi
+# 39.4.2 A leading zero still reads as a budget, not as a file name
+"$ZXC_BIN" -3 --favor-decode-speed=25 -c "$PDS" > "$TEST_DIR/pds_eq25.zxc"
+"$ZXC_BIN" -3 --favor-decode-speed 025 -c "$PDS" > "$TEST_DIR/pds_sep025.zxc"
+if cmp -s "$TEST_DIR/pds_eq25.zxc" "$TEST_DIR/pds_sep025.zxc"; then
+    log_pass "--favor-decode-speed 025 reads budget 25"
+else
+    log_fail "--favor-decode-speed 025 not read as budget 25"
+fi
+# 39.5 The budget is 1 to 100
+if ! "$ZXC_BIN" -3 --favor-decode-speed=0 -c "$PDS" > /dev/null 2>&1 && \
+   ! "$ZXC_BIN" -3 --favor-decode-speed 0 -c "$PDS" > /dev/null 2>&1 && \
+   ! "$ZXC_BIN" -3 --favor-decode-speed=101 -c "$PDS" > /dev/null 2>&1 && \
+   ! "$ZXC_BIN" -3 --favor-decode-speed=x -c "$PDS" > /dev/null 2>&1; then
+    log_pass "--favor-decode-speed rejects a budget outside 1-100"
+else
+    log_fail "--favor-decode-speed accepted a bad budget"
+fi
+# 39.6 Benchmark mode reports the budget
+if "$ZXC_BIN" -b1 -j --favor-decode-speed=25 "$TEST_FILE_ARG" 2>/dev/null | grep -q '"split_budget_pct": 25'; then
+    log_pass "-b -j reports split_budget_pct"
+else
+    log_fail "-b -j does not report split_budget_pct"
+fi
+rm -f "$TEST_DIR"/pds_*
 
 # 41. An output naming the input in another letter case, on a case-insensitive
 #     filesystem (Windows, default macOS), is the input: refused, input intact
@@ -2164,7 +2384,7 @@ cp "${TEST_FILE}.orig" "$CASE_IN"
 if [[ ! -e "$CASE_OUT" ]]; then
     echo "  [SKIP] case-sensitive filesystem"
 else
-    if "$ZXC_BIN" -q -k -f -o "$CASE_OUT" "$CASE_IN" 2>/dev/null; then
+    if "$ZXC_BIN" -q -f -o "$CASE_OUT" "$CASE_IN" 2>/dev/null; then
         log_fail "-f -o onto the input in another case was not refused"
     elif cmp -s "$CASE_IN" "${TEST_FILE}.orig"; then
         log_pass "-f -o onto the input in another case is refused, input kept"
@@ -2184,7 +2404,7 @@ rm -f "$LINK_OUT"
 if ! ln "$LINK_IN" "$LINK_OUT" 2>/dev/null || [[ "$(stat -c '%h' "$LINK_IN" 2>/dev/null || stat -f '%l' "$LINK_IN")" != 2 ]]; then
     echo "  [SKIP] hard links not supported here"
 elif [[ $IS_WINDOWS -eq 1 ]]; then
-    if "$ZXC_BIN" -q -k -f -o "$LINK_OUT" "$LINK_IN" 2>/dev/null; then
+    if "$ZXC_BIN" -q -f -o "$LINK_OUT" "$LINK_IN" 2>/dev/null; then
         log_fail "-f -o onto a hard link to the input was not refused"
     elif cmp -s "$LINK_IN" "${TEST_FILE}.orig"; then
         log_pass "-f -o onto a hard link to the input is refused, input kept"
@@ -2192,7 +2412,7 @@ elif [[ $IS_WINDOWS -eq 1 ]]; then
         log_fail "-f -o onto a hard link to the input destroyed it"
     fi
 else
-    if ! "$ZXC_BIN" -q -k -f -o "$LINK_OUT" "$LINK_IN" 2>/dev/null; then
+    if ! "$ZXC_BIN" -q -f -o "$LINK_OUT" "$LINK_IN" 2>/dev/null; then
         log_fail "-f -o onto a hard link to the input was refused"
     elif cmp -s "$LINK_IN" "${TEST_FILE}.orig" && "$ZXC_BIN" -d -c "$LINK_OUT" | cmp -s - "${TEST_FILE}.orig"; then
         log_pass "-f -o onto a hard link to the input replaces the link, input kept"
@@ -2201,6 +2421,390 @@ else
     fi
 fi
 rm -f "$LINK_IN" "$LINK_OUT"
+
+# A read error is not the end of the input: no archive of what was read so far
+case "$(uname -s 2>/dev/null)" in
+    MINGW*|MSYS*|CYGWIN*) echo "  [SKIP] directory as stdin: POSIX only" ;;
+    *)
+        READ_ERR_OUT="$TEST_DIR/read_error.zxc"
+        if "$ZXC_BIN" -q -o "$READ_ERR_OUT" < "$TEST_DIR" 2>/dev/null; then
+            log_fail "Compressing an unreadable stdin reported success"
+        elif [ -e "$READ_ERR_OUT" ]; then
+            log_fail "Compressing an unreadable stdin left an output"
+        else
+            log_pass "A read error on the input fails and leaves no output"
+        fi
+        ;;
+esac
+
+# stdin is used as it is: never reopened, so neither lost nor rewound
+case "$(uname -s 2>/dev/null)" in
+    MINGW*|MSYS*|CYGWIN*) echo "  [SKIP] closed or positioned stdin: POSIX only" ;;
+    *)
+        STDIN_OUT="$TEST_DIR/stdin_closed.zxc"
+        if "$ZXC_BIN" -q -o "$STDIN_OUT" <&- 2>/dev/null; then
+            log_fail "Compressing a closed stdin reported success"
+        else
+            log_pass "A closed stdin fails"
+        fi
+        rm -f "$STDIN_OUT"
+
+        STDIN_POS="$TEST_DIR/stdin_pos"
+        printf 'SKIPMEpayload' > "$STDIN_POS"
+        if [ "$( (head -c 6 > /dev/null; "$ZXC_BIN" -c | "$ZXC_BIN" -dc) < "$STDIN_POS" )" = "payload" ]; then
+            log_pass "stdin keeps the position it was handed"
+        else
+            log_fail "stdin was rewound"
+        fi
+        rm -f "$STDIN_POS"
+        ;;
+esac
+
+# File operands: none is ever silently dropped
+OP_A="$TEST_DIR/op_a"; OP_B="$TEST_DIR/op_b"; OP_C="$TEST_DIR/op_c"
+printf 'first operand' > "$OP_A"; printf 'second operand' > "$OP_B"; printf 'third' > "$OP_C"
+if "$ZXC_BIN" -q -k -f "$OP_A" "$OP_B" "$OP_C" 2>/dev/null; then
+    log_fail "Three operands without -m were accepted"
+elif [ "$(cat "$OP_B")" = "second operand" ]; then
+    log_pass "Three operands without -m are refused, nothing overwritten"
+else
+    log_fail "Three operands without -m overwrote the second"
+fi
+if "$ZXC_BIN" -q -k -f "$OP_A" "$OP_B" -o "$OP_C" 2>/dev/null; then
+    log_fail "Two operands with -o were accepted"
+else
+    log_pass "Two operands with -o are refused"
+fi
+"$ZXC_BIN" -q -k -f -C -o "${OP_A}.zxc" "$OP_A"
+"$ZXC_BIN" -q -k -f -C -o "${OP_B}.zxc" "$OP_B"
+if [ "$("$ZXC_BIN" -dc "${OP_A}.zxc" "${OP_B}.zxc")" = "first operandsecond operand" ]; then
+    log_pass "-dc decodes every operand"
+else
+    log_fail "-dc dropped an operand"
+fi
+if [ "$("$ZXC_BIN" -c "$OP_A" "$OP_B" | "$ZXC_BIN" -dc)" = "first operandsecond operand" ]; then
+    log_pass "-c compresses every operand"
+else
+    log_fail "-c dropped an operand"
+fi
+cp "${OP_B}.zxc" "${OP_B}.bad.zxc"
+printf 'XXXX' | dd of="${OP_B}.bad.zxc" bs=1 seek=16 conv=notrunc 2>/dev/null
+if "$ZXC_BIN" -t "${OP_A}.zxc" "${OP_B}.bad.zxc" > /dev/null 2>&1; then
+    log_fail "-t skipped the second operand"
+else
+    log_pass "-t tests every operand"
+fi
+printf 'from stdin' | "$ZXC_BIN" -q -f - "$OP_C"
+if [ "$("$ZXC_BIN" -dc "$OP_C")" = "from stdin" ]; then
+    log_pass "A second operand names the output of stdin input"
+else
+    log_fail "A second operand after - was ignored"
+fi
+rm -f "$OP_A" "$OP_B" "$OP_C" "${OP_A}.zxc" "${OP_B}.zxc" "${OP_B}.bad.zxc"
+
+# A corrupt block: the output is every block before it, however the jobs finish
+RACE_DATA="$TEST_DIR/race_data"; RACE_XC="$TEST_DIR/race.zxc"
+head -c 1048576 /dev/urandom > "$RACE_DATA"
+"$ZXC_BIN" -q -k -f -C -B 256K -o "$RACE_XC" "$RACE_DATA"
+RACE_SZ=$(wc -c < "$RACE_XC" | tr -d ' ')
+printf 'XXXX' | dd of="$RACE_XC" bs=1 seek=$((RACE_SZ * 5 / 8)) conv=notrunc 2>/dev/null
+for RACE_T in 1 4; do
+    for RACE_I in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
+        RACE_OUT=$("$ZXC_BIN" -dc -T "$RACE_T" "$RACE_XC" 2>/dev/null | wc -c | tr -d ' ') || true
+        if [ "$RACE_OUT" != "524288" ]; then
+            log_fail "Corrupt block at -T $RACE_T: $RACE_OUT bytes before the error, expected 524288"
+        fi
+    done
+done
+log_pass "A corrupt block leaves exactly the blocks before it"
+rm -f "$RACE_DATA" "$RACE_XC"
+
+# -f replaces the output only once the new one is complete
+FORCE_DIR="$TEST_DIR/force_dir"; mkdir -p "$FORCE_DIR"
+printf 'not an archive' > "$FORCE_DIR/bad.zxc"
+printf 'precious' > "$FORCE_DIR/keep"
+if "$ZXC_BIN" -q -df "$FORCE_DIR/bad.zxc" "$FORCE_DIR/keep" 2>/dev/null; then
+    log_fail "-df of a bad archive reported success"
+elif [ "$(cat "$FORCE_DIR/keep")" != "precious" ]; then
+    log_fail "-df of a bad archive destroyed the existing output"
+elif ls -A "$FORCE_DIR" | grep -q '^\.zxc-'; then
+    log_fail "-df of a bad archive left a temporary file"
+else
+    log_pass "-f keeps the existing output when the operation fails"
+fi
+printf 'fresh content' > "$FORCE_DIR/in"
+"$ZXC_BIN" -q -k -f -o "$FORCE_DIR/in.zxc" "$FORCE_DIR/in"
+"$ZXC_BIN" -q -df "$FORCE_DIR/in.zxc" "$FORCE_DIR/keep"
+if [ "$(cat "$FORCE_DIR/keep")" != "fresh content" ]; then
+    log_fail "-df did not replace the existing output"
+elif ls -A "$FORCE_DIR" | grep -q '^\.zxc-'; then
+    log_fail "-df left a temporary file"
+else
+    log_pass "-f replaces the existing output on success"
+fi
+rm -rf "$FORCE_DIR"
+
+# A fatal signal leaves no partial output, and the output being replaced intact
+case "$(uname -s 2>/dev/null)" in
+    MINGW*|MSYS*|CYGWIN*) echo "  [SKIP] signal cleanup: POSIX only" ;;
+    *)
+        SIG_DIR="$TEST_DIR/sig_dir"; mkdir -p "$SIG_DIR"
+        SIG_FIFO="$SIG_DIR/fifo"; mkfifo "$SIG_FIFO"
+        SIG_OUT="$SIG_DIR/out.zxc"
+
+        # $1: extra option, $2: the file to wait for, $3: signal (default TERM)
+        sig_run() {
+            "$ZXC_BIN" -q $1 -o "$SIG_OUT" < "$SIG_FIFO" &
+            SIG_PID=$!
+            exec 9> "$SIG_FIFO"
+            printf 'partial' >&9
+            SIG_N=0
+            while [ "$SIG_N" -lt 100 ] && ! ls -A "$SIG_DIR" | grep -q "$2"; do
+                sleep 0.1
+                SIG_N=$((SIG_N + 1))
+            done
+            kill "-${3:-TERM}" "$SIG_PID"
+            SIG_RC=0
+            wait "$SIG_PID" || SIG_RC=$?
+            exec 9>&-
+        }
+
+        sig_run "" '^out\.zxc$'
+        if [ "$SIG_RC" -ne 143 ]; then
+            log_fail "SIGTERM: exit status $SIG_RC instead of 143"
+        elif [ -e "$SIG_OUT" ]; then
+            log_fail "SIGTERM left a partial output"
+        else
+            log_pass "A fatal signal removes the partial output"
+        fi
+
+        printf 'precious' > "$SIG_OUT"
+        sig_run "-f" '^\.zxc-'
+        if [ "$SIG_RC" -ne 143 ]; then
+            log_fail "SIGTERM with -f: exit status $SIG_RC instead of 143"
+        elif [ "$(cat "$SIG_OUT")" != "precious" ]; then
+            log_fail "SIGTERM with -f damaged the existing output"
+        elif ls -A "$SIG_DIR" | grep -q '^\.zxc-'; then
+            log_fail "SIGTERM with -f left a temporary file"
+        else
+            log_pass "A fatal signal leaves the output being replaced intact"
+        fi
+
+        rm -f "$SIG_OUT"
+        for SIG_SPEC in PIPE:141 XCPU:152; do
+            sig_run "" '^out\.zxc$' "${SIG_SPEC%:*}"
+            if [ "$SIG_RC" -ne "${SIG_SPEC#*:}" ] || [ -e "$SIG_OUT" ]; then
+                log_fail "SIG${SIG_SPEC%:*}: status $SIG_RC, or a partial output left"
+            fi
+        done
+        log_pass "SIGPIPE and SIGXCPU also remove the partial output"
+        rm -rf "$SIG_DIR"
+        ;;
+esac
+
+# "- -" is stdin to stdout; no file named after the second dash
+DASH_OUT="$TEST_DIR/dash.out"
+rm -f ./-
+printf 'through' | "$ZXC_BIN" -q - - > "$DASH_OUT"
+if [ -e ./- ]; then
+    rm -f ./-
+    log_fail "zxc - - created a file named -"
+elif [ "$("$ZXC_BIN" -dc "$DASH_OUT")" = "through" ]; then
+    log_pass "zxc - - writes to stdout"
+else
+    log_fail "zxc - - lost its output"
+fi
+rm -f "$DASH_OUT"
+
+# -t -j over several files is one JSON document, a missing file included
+JT_A="$TEST_DIR/jt_a.zxc"
+printf 'json test' | "$ZXC_BIN" -q > "$JT_A"
+JT_OUT=$("$ZXC_BIN" -t -j "$JT_A" "$TEST_DIR/jt_missing.zxc" "$JT_A" 2>/dev/null) || true
+if [ "$(printf '%s\n' "$JT_OUT" | head -1)" = "[" ] && [ "$(printf '%s\n' "$JT_OUT" | tail -1)" = "]" ] &&
+    [ "$(printf '%s\n' "$JT_OUT" | grep -c '^,$')" = "2" ] &&
+    [ "$(printf '%s\n' "$JT_OUT" | grep -c '"status"')" = "3" ]; then
+    log_pass "-t -j over several files prints one array"
+else
+    log_fail "-t -j over several files: $JT_OUT"
+fi
+rm -f "$JT_A"
+
+# -f steps over a temporary left under this pid; -r takes none of them
+case "$(uname -s 2>/dev/null)" in
+    MINGW*|MSYS*|CYGWIN*) echo "  [SKIP] leftover temporary: POSIX only" ;;
+    *)
+        STALE_DIR="$TEST_DIR/stale_dir"; mkdir -p "$STALE_DIR"
+        printf 'stale input' > "$STALE_DIR/in"; printf 'old' > "$STALE_DIR/tgt"
+        STALE_ARGS="-q -k -f -o $STALE_DIR/tgt $STALE_DIR/in"
+        if ZXC_BIN="$ZXC_BIN" STALE_DIR="$STALE_DIR" STALE_ARGS="$STALE_ARGS" \
+            sh -c ': > "$STALE_DIR/.zxc-$$-0.tmp"; exec "$ZXC_BIN" $STALE_ARGS' &&
+            [ "$("$ZXC_BIN" -dc "$STALE_DIR/tgt")" = "stale input" ]; then
+            log_pass "-f steps over a temporary left under its pid"
+        else
+            log_fail "-f failed on a temporary left under its pid"
+        fi
+        "$ZXC_BIN" -q -r -k -f "$STALE_DIR"
+        if ls -A "$STALE_DIR" | grep -q '^\.zxc-.*\.zxc$'; then
+            log_fail "-r compressed a leftover temporary"
+        else
+            log_pass "-r leaves leftover temporaries alone"
+        fi
+        rm -rf "$STALE_DIR"
+        ;;
+esac
+
+# 35. Colored output (--color)
+echo "Testing Colored Output (--color)..."
+ESC=$(printf '\033')
+"$ZXC_BIN" -z -f -k "$TEST_FILE_ARG" 2> /dev/null
+
+# 35.1 --color=always colors -t results, even through a pipe; never the progress bar
+OUT=$("$ZXC_BIN" --color=always -t "$TEST_FILE_ARG.zxc")
+"$ZXC_BIN" --color=always --progress=always -f -c "$TEST_FILE_ARG" > /dev/null \
+    2> "$TEST_DIR/color1.err"
+if [[ "$OUT" == *"${ESC}["*"OK"* ]] && ! grep -q "$ESC" "$TEST_DIR/color1.err"; then
+    log_pass "--color=always emits ANSI colors off-tty"
+else
+    log_fail "--color=always should emit ANSI colors"
+fi
+
+# 35.2 auto off-tty, never, and NO_COLOR stay plain
+OUT_A=$("$ZXC_BIN" -t "$TEST_FILE_ARG.zxc" 2>&1)
+OUT_N=$("$ZXC_BIN" --color=never -t "$TEST_FILE_ARG.zxc" 2>&1)
+OUT_E=$(NO_COLOR=1 "$ZXC_BIN" -t "$TEST_FILE_ARG.zxc" 2>&1)
+if [[ "$OUT_A" != *"$ESC"* ]] && [[ "$OUT_N" != *"$ESC"* ]] && [[ "$OUT_E" != *"$ESC"* ]]; then
+    log_pass "--color=auto off-tty, --color=never and NO_COLOR are plain"
+else
+    log_fail "No ANSI colors expected (auto off-tty / never / NO_COLOR)"
+fi
+
+# 35.3 Errors get a colored prefix; invalid --color values are rejected
+set +e
+ERR=$("$ZXC_BIN" --color=always -B 3 "$TEST_FILE_ARG" 2>&1)
+"$ZXC_BIN" --color=bogus "$TEST_FILE_ARG" > /dev/null 2>&1
+RET=$?
+set -e
+if [[ "$ERR" == *"${ESC}["*"Error:"* ]] && [[ $RET -ne 0 ]]; then
+    log_pass "--color colors errors and rejects invalid values"
+else
+    log_fail "--color: colored error prefix / invalid value check failed"
+fi
+
+# 35.4 --color placed after the failing option still applies to its error
+set +e
+ERR_LATE=$("$ZXC_BIN" -B 3 --color=always "$TEST_FILE_ARG" 2>&1)
+ERR_LAST=$("$ZXC_BIN" --color=always -B 3 --color=never "$TEST_FILE_ARG" 2>&1)
+# "--color=always" is here the value of -o, not an option
+ERR_ARG=$("$ZXC_BIN" --color=never -o --color=always -B 3 "$TEST_FILE_ARG" 2>&1)
+# The early look at --color must not report a bad option a second time
+ERR_ONCE=$("$ZXC_BIN" --color=always --zxc-no-such-option "$TEST_FILE_ARG" 2>&1 |
+    grep -c 'zxc-no-such-option')
+set -e
+if [[ "$ERR_LATE" == *"${ESC}["*"Error:"* ]] && [[ "$ERR_LAST" != *"$ESC"* ]] &&
+    [[ "$ERR_ARG" == *"Error:"* ]] && [[ "$ERR_ARG" != *"$ESC"* ]] && [[ "$ERR_ONCE" -le 1 ]]; then
+    log_pass "--color applies to errors raised by earlier options"
+else
+    log_fail "--color after the failing option should apply (last one wins)"
+fi
+
+# 35.4b The early look at --color leaves the argument order alone: a file named
+# as a number, before an option taking an optional number, stays a file
+case "$(uname -s 2>/dev/null)" in
+    MINGW*|MSYS*|CYGWIN*) echo "  [SKIP] options after a file: POSIX getopt only" ;;
+    *)
+        cp "$TEST_FILE" "$TEST_DIR/25"
+        rm -f "$TEST_DIR/25.zxc"
+        set +e
+        (cd "$TEST_DIR" && "$ZXC_ABS" -q -k -f 25 --favor-decode-speed < /dev/null > /dev/null 2>&1)
+        set -e
+        if [[ -s "$TEST_DIR/25.zxc" ]]; then
+            log_pass "A numeric file name before --favor-decode-speed stays a file"
+        else
+            log_fail "File '25' was taken as the value of a later option"
+        fi
+        rm -f "$TEST_DIR/25" "$TEST_DIR/25.zxc"
+        ;;
+esac
+
+# 35.5 On a terminal: auto colors, and NO_COLOR, TERM=dumb and --color=never do not.
+# Runs the command on a pseudo-terminal: util-linux script, else the BSD one.
+run_tty() {
+    if script -qec true /dev/null > /dev/null 2>&1 < /dev/null; then
+        script -qec "$(printf '%q ' "$@")" /dev/null < /dev/null
+    else
+        script -q /dev/null "$@" < /dev/null
+    fi
+}
+# An MSYS pty is a pipe to a native Windows zxc.exe, never a console.
+TTY_OK=0
+case "$(uname -s 2>/dev/null)" in
+    MINGW*|MSYS*|CYGWIN*) ;;
+    *)
+        if [[ "$(run_tty sh -c 'test -t 1 && test -t 2 && echo ZXC_TTY' 2> /dev/null || true)" == *ZXC_TTY* ]]; then
+            TTY_OK=1
+        fi
+        ;;
+esac
+if [[ $TTY_OK -eq 1 ]]; then
+    TTY_A=$(run_tty env -u NO_COLOR TERM=xterm "$ZXC_BIN" -t "$TEST_FILE_ARG.zxc" 2>&1 || true)
+    TTY_E=$(run_tty env NO_COLOR=1 TERM=xterm "$ZXC_BIN" -t "$TEST_FILE_ARG.zxc" 2>&1 || true)
+    TTY_D=$(run_tty env -u NO_COLOR TERM=dumb "$ZXC_BIN" -t "$TEST_FILE_ARG.zxc" 2>&1 || true)
+    TTY_N=$(run_tty env -u NO_COLOR TERM=xterm "$ZXC_BIN" --color=never -t "$TEST_FILE_ARG.zxc" 2>&1 || true)
+    if [[ "$TTY_A" == *"${ESC}["*"OK"* ]] && [[ "$TTY_E" == *"OK"* ]] && [[ "$TTY_E" != *"$ESC"* ]] &&
+        [[ "$TTY_D" == *"OK"* ]] && [[ "$TTY_D" != *"$ESC"* ]] &&
+        [[ "$TTY_N" == *"OK"* ]] && [[ "$TTY_N" != *"$ESC"* ]]; then
+        log_pass "On a terminal, auto colors; NO_COLOR, TERM=dumb and --color=never do not"
+    else
+        log_fail "Terminal color policy (auto / NO_COLOR / TERM=dumb / --color=never)"
+    fi
+else
+    echo "  [SKIP] terminal color policy: no pseudo-terminal (script) available"
+fi
+rm -f "$TEST_DIR/color1.err"
+
+# JSON output escapes file names: a quote or a backslash must not break the string
+case "$(uname -s 2>/dev/null)" in
+    MINGW*|MSYS*|CYGWIN*) echo "  [SKIP] quote and backslash in a file name: POSIX only" ;;
+    *)
+        JSON_NAME="$TEST_DIR/q\"b\\c"
+        JSON_WANT='q\"b\\c.zxc"'
+        cp "$TEST_FILE" "$JSON_NAME"
+        "$ZXC_BIN" -q -k -f "$JSON_NAME"
+        set +e
+        JSON_L=$("$ZXC_BIN" -l -j "$JSON_NAME.zxc")
+        JSON_T=$("$ZXC_BIN" -t -j "$JSON_NAME.zxc")
+        JSON_E=$("$ZXC_BIN" -t -j "$JSON_NAME.missing.zxc" 2> /dev/null)
+        set -e
+        if [[ "$JSON_L" == *"$JSON_WANT"* ]] && [[ "$JSON_T" == *"$JSON_WANT"* ]] &&
+            [[ "$JSON_E" == *'q\"b\\c.missing.zxc"'* ]]; then
+            log_pass "JSON output escapes quotes and backslashes in file names"
+        else
+            log_fail "JSON file names should be escaped (-l -j, -t -j)"
+        fi
+        rm -f "$JSON_NAME" "$JSON_NAME.zxc"
+        ;;
+esac
+
+# A failed write is reported as such, even with a corrupt block further on
+case "$(uname -s 2>/dev/null)" in
+    MINGW*|MSYS*|CYGWIN*) echo "  [SKIP] write failure code: POSIX only" ;;
+    *)
+        WF_DATA="$TEST_DIR/wf_data"; WF_XC="$TEST_DIR/wf.zxc"
+        head -c 8388608 /dev/urandom > "$WF_DATA"
+        "$ZXC_BIN" -q -k -f -C -B 2M -o "$WF_XC" "$WF_DATA"
+        WF_SZ=$(wc -c < "$WF_XC" | tr -d ' ')
+        printf 'XXXX' | dd of="$WF_XC" bs=1 seek=$((WF_SZ * 7 / 8)) conv=notrunc 2>/dev/null
+        for WF_I in 1 2 3 4 5; do
+            WF_ERR=$("$ZXC_BIN" -dc -T 4 "$WF_XC" 2>&1 1</dev/null) || true
+            case "$WF_ERR" in
+                *ZXC_ERROR_IO*) ;;
+                *) log_fail "Write failure reported as: $WF_ERR" ;;
+            esac
+        done
+        log_pass "A failed write is reported as an I/O error"
+        rm -f "$WF_DATA" "$WF_XC"
+        ;;
+esac
 
 echo "All tests passed!"
 exit 0

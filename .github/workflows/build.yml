@@ -3,10 +3,10 @@ name: Build & Release
 on:
   workflow_dispatch:
   push:
-    branches: [ main ]
+    branches: [ main, 'release/**' ]
     tags: [ 'v*' ]      # pre-flight: build and test before the release goes public
   pull_request:
-    branches: [ main, candidate ]
+    branches: [ main, 'release/**' ]
   release:
     types: [ published ]
 
@@ -18,6 +18,48 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
 
 jobs:
+  # vX.Y.0 must be on main and vX.Y.Z (Z > 0) on release/X.Y (see CONTRIBUTING.md),
+  # checked on the tag push and again before the release assets are uploaded.
+  tag-placement:
+    name: Check the tag's branch
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-slim
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          filter: blob:none   # only the commit graph is needed
+          persist-credentials: false
+
+      - name: Check that the tag is reachable from its branch
+        run: |
+          set -euo pipefail
+          tag="$GITHUB_REF_NAME"
+          if [[ ! "$tag" =~ ^v([0-9]+)\.([0-9]+)\.([0-9]+)(-.+)?$ ]]; then
+            echo "::error::$tag is not a vX.Y.Z tag"
+            exit 1
+          fi
+          line="${BASH_REMATCH[1]}.${BASH_REMATCH[2]}"
+          if [ "${BASH_REMATCH[3]}" = 0 ]; then
+            branch=main
+          else
+            branch="release/$line"
+          fi
+          # ^{commit}: GITHUB_SHA may name the tag object of an annotated tag.
+          commit=$(git rev-parse "refs/tags/$tag^{commit}")
+          if ! git rev-parse --verify --quiet "refs/remotes/origin/$branch" > /dev/null; then
+            echo "::error::$tag belongs on $branch, which does not exist: create it from v$line.0 first"
+            exit 1
+          fi
+          if ! git merge-base --is-ancestor "$commit" "origin/$branch"; then
+            echo "::error::$tag points to ${commit:0:10}, which is not on $branch: tag a commit of $branch instead"
+            exit 1
+          fi
+          echo "$tag (${commit:0:10}) is on $branch"
+
   build-test-unix:
     name: Build ${{ matrix.name }}
     runs-on: ${{ matrix.os }}
@@ -38,7 +80,11 @@ jobs:
           - name: macOS arm64
             os: macos-26
             platform: macos-arm64
-            cmake_flags: "-DZXC_NATIVE_ARCH=OFF"
+            cmake_flags: "-DZXC_NATIVE_ARCH=OFF -DCMAKE_OSX_DEPLOYMENT_TARGET=15.0"
+          - name: macOS x86_64
+            os: macos-26-intel
+            platform: macos-x86_64
+            cmake_flags: "-DZXC_NATIVE_ARCH=OFF -DCMAKE_OSX_DEPLOYMENT_TARGET=15.0"
 
 
     steps:
@@ -108,7 +154,7 @@ jobs:
 
       - name: Upload Artifacts
         if: github.event_name == 'release'
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: zxc-${{ matrix.platform }}
           path: ${{ env.ARCHIVE }}
@@ -146,7 +192,7 @@ jobs:
 
     steps:
       - name: Setup MSYS2
-        uses: msys2/setup-msys2@66cd2cce69caa17b53920067426061ca1de3a884 # v2.32.0
+        uses: msys2/setup-msys2@ec48f7c5447b3140e2b088413ae3a55687bccb6e # v2.33.0
         with:
           msystem: ${{ matrix.msystem }}
           update: true
@@ -228,7 +274,7 @@ jobs:
 
       - name: Upload Artifacts
         if: github.event_name == 'release'
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: zxc-${{ matrix.platform }}
           path: ${{ env.ARCHIVE }}
@@ -264,7 +310,7 @@ jobs:
           "$ZXC" -7 "zxc-${VERSION}.tar" -o "zxc-${VERSION}.tar.zxc"   # 7 = ULTRA, the densest level
 
       - name: Upload source artifacts
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: source
           path: |
@@ -305,14 +351,14 @@ jobs:
           jq empty "$SBOM_FILE"
 
       - name: Upload SBOM artifact
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: sbom
           path: zxc-${{ steps.ref.outputs.version }}-sbom.spdx.json
 
   release:
     name: Upload the release assets
-    needs: [build-test-unix, build-test-windows, source-tarball, sbom]
+    needs: [tag-placement, build-test-unix, build-test-windows, source-tarball, sbom]
     outputs:
       digests: ${{ steps.sums.outputs.digests }}
     runs-on: ubuntu-latest
@@ -337,7 +383,7 @@ jobs:
 
       # One attestation per asset: archives, sources, SBOM.
       - name: Attest build provenance (SLSA)
-        uses: actions/attest-build-provenance@0f67c3f4856b2e3261c31976d6725780e5e4c373 # v4.1.1
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-path: release/*
 
@@ -406,6 +452,36 @@ jobs:
           PROV: ${{ needs.provenance.outputs.provenance-name }}
         run: gh release upload "$GITHUB_REF_NAME" "$PROV" --clobber
 
+  # Publishing ticks "Set as the latest release" by default: a patch on an older line
+  # (v1.0.1 after v1.1.0) hands the badge back to the newest version.
+  latest-release:
+    name: Keep the newest version as latest
+    needs: tag-placement
+    if: github.event_name == 'release' && !github.event.release.prerelease
+    runs-on: ubuntu-slim
+    permissions:
+      contents: write
+    env:
+      GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - name: Mark the newest release as latest
+        run: |
+          set -euo pipefail
+          released=$(gh api --paginate "repos/$GH_REPO/releases" \
+              --jq '.[] | select((.draft or .prerelease) | not) | .tag_name')
+          # This release counts too: the list may not include it yet.
+          newest=$(printf '%s\n' "$GITHUB_REF_NAME" "$released" \
+            | { grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' || true; } | sort -V | tail -n 1)
+          if [ -z "$newest" ]; then
+            echo "No published vX.Y.Z release: nothing to mark"
+          elif [ "$newest" = "$GITHUB_REF_NAME" ]; then
+            echo "$GITHUB_REF_NAME is the newest release"
+          else
+            echo "$GITHUB_REF_NAME is older than $newest: $newest stays the latest release"
+            gh release edit "$newest" --latest
+          fi
+
   # Last: a registry version can never be reused, so nothing is published until the
   # release itself is complete and its provenance is attached.
   release-wrappers:
@@ -423,12 +499,12 @@ jobs:
         run: |
           # No `set -e` short-circuit: one failed dispatch must not strand the others.
           rc=0
-          for w in wrapper-python wrapper-nodejs wrapper-wasm wrapper-rust wrapper-go; do
+          for w in binding-python binding-nodejs binding-wasm binding-rust binding-go; do
             gh workflow run "$w.yml" --ref "$GITHUB_REF_NAME" || { echo "::error::$w not dispatched"; rc=1; }
           done
           # A dispatch only means accepted. Green here does not mean the packages shipped.
           sleep 10
-          for w in wrapper-python wrapper-nodejs wrapper-wasm wrapper-rust wrapper-go; do
+          for w in binding-python binding-nodejs binding-wasm binding-rust binding-go; do
             gh run list --workflow "$w.yml" --branch "$GITHUB_REF_NAME" --limit 1 \
               --json url,status --jq '"  \(.[0].status)  \(.[0].url)"' || true
           done

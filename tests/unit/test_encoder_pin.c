@@ -5,7 +5,7 @@
  * Copyright (c) Bertrand Lebonnois and contributors.
  */
 
-#include "../include/zxc_dict.h"
+#include "../../include/zxc_dict.h"
 #include "test_common.h"
 
 /* Pins the encoder's output: round-trip tests accept any valid parse, so a
@@ -34,6 +34,18 @@ static const pin_t k_pinned[PIN_N_LEVELS] = {
     {0x94A86B43DDE7F561ULL, 139528}, /* level 5 */
     {0xC1FEBE4D18A42B2AULL, 130401}, /* level 6 */
     {0xB30932DF2B576440ULL, 111912}, /* level 7 */
+};
+
+/* Same inputs and block sizes with ZXC_C_FAVOR_DECODE_SPEED at its default budget
+ * (the split, levels 3-7). */
+static const pin_t k_pinned_dspeed[PIN_N_LEVELS] = {
+    {0x36C96735B3A565DBULL, 223833}, /* level 1 */
+    {0xB5EB4781D0EFE78AULL, 222393}, /* level 2 */
+    {0x3240D05EDF52F291ULL, 190958}, /* level 3 */
+    {0x4170011D228B49EDULL, 189063}, /* level 4 */
+    {0xE6E13B1EDF6699ACULL, 145321}, /* level 5 */
+    {0x582816D48049A8B5ULL, 138637}, /* level 6 */
+    {0xD516E3A9383E3F81ULL, 119796}, /* level 7 */
 };
 
 /* Same inputs in 4 KB blocks, with a dictionary trained on them. */
@@ -119,27 +131,36 @@ static void pin_gen_mixed(uint8_t* buf, const size_t n) {
  * the archives of a level into its pin. */
 static int pin_pass(const uint8_t* src, uint8_t* comp, const size_t cap, uint8_t* back,
                     const size_t* block_sizes, const size_t n_block_sizes, const void* dict,
-                    const size_t dict_size, const void* dict_huf, pin_t got[PIN_N_LEVELS]) {
-    const zxc_decompress_opts_t dop = {
-        .checksum_enabled = 1, .dict = dict, .dict_size = dict_size, .dict_huf = dict_huf};
-    for (int level = 1; level <= PIN_N_LEVELS; level++) {
+                    const size_t dict_size, const void* dict_huf, const int favor_decode_speed,
+                    pin_t got[PIN_N_LEVELS]) {
+    zxc_cctx* const cctx = zxc_create_cctx();
+    zxc_dctx* const dctx = zxc_create_dctx();
+    int ok =
+        cctx && dctx && zxc_cctx_set_param(cctx, ZXC_C_CHECKSUM, 1) == ZXC_OK &&
+        zxc_cctx_set_param(cctx, ZXC_C_FAVOR_DECODE_SPEED,
+                           favor_decode_speed ? ZXC_FAVOR_DECODE_SPEED_DEFAULT : 0) == ZXC_OK &&
+        zxc_cctx_set_dict(cctx, dict, dict_size, dict_huf) == ZXC_OK &&
+        zxc_dctx_set_param(dctx, ZXC_D_CHECKSUM, 1) == ZXC_OK &&
+        zxc_dctx_set_dict(dctx, dict, dict_size, dict_huf) == ZXC_OK;
+    if (!ok) printf("  [FAIL] context setup\n");
+    for (int level = 1; ok && level <= PIN_N_LEVELS; level++) {
         pin_t p = {0, 0};
-        for (size_t in = 0; in < PIN_N_INPUTS; in++) {
+        for (size_t in = 0; ok && in < PIN_N_INPUTS; in++) {
             const uint8_t* const data = src + in * PIN_INPUT_SIZE;
-            for (size_t b = 0; b < n_block_sizes; b++) {
-                const zxc_compress_opts_t co = {.level = level,
-                                                .block_size = block_sizes[b],
-                                                .checksum_enabled = 1,
-                                                .dict = dict,
-                                                .dict_size = dict_size,
-                                                .dict_huf = dict_huf};
-                const int64_t c = zxc_compress(data, PIN_INPUT_SIZE, comp, cap, &co);
+            for (size_t b = 0; ok && b < n_block_sizes; b++) {
+                const int64_t c = zxc_cctx_set_param(cctx, ZXC_C_LEVEL, level) == ZXC_OK &&
+                                          zxc_cctx_set_param(cctx, ZXC_C_BLOCK_SIZE,
+                                                             (int64_t)block_sizes[b]) == ZXC_OK
+                                      ? zxc_compress_cctx(cctx, data, PIN_INPUT_SIZE, comp, cap)
+                                      : ZXC_ERROR_BAD_PARAM;
                 if (c <= 0 ||
-                    zxc_decompress(comp, (size_t)c, back, PIN_INPUT_SIZE, &dop) != PIN_INPUT_SIZE ||
+                    zxc_decompress_dctx(dctx, comp, (size_t)c, back, PIN_INPUT_SIZE) !=
+                        PIN_INPUT_SIZE ||
                     memcmp(back, data, PIN_INPUT_SIZE) != 0) {
                     printf("  [FAIL] level %d, input %zu, block size %zu%s: round trip (%lld)\n",
                            level, in, block_sizes[b], dict ? ", dict" : "", (long long)c);
-                    return 0;
+                    ok = 0;
+                    break;
                 }
                 p.hash = rapidhash_withSeed(comp, (size_t)c, p.hash);
                 p.size += (size_t)c;
@@ -147,7 +168,9 @@ static int pin_pass(const uint8_t* src, uint8_t* comp, const size_t cap, uint8_t
         }
         got[level - 1] = p;
     }
-    return 1;
+    zxc_free_cctx(cctx);
+    zxc_free_dctx(dctx);
+    return ok;
 }
 
 /* Compares a pass with its table; on a mismatch, prints the table to paste. */
@@ -173,28 +196,31 @@ int test_encoder_output_pinned(void) {
 
     static const size_t k_block_sizes[] = {0 /* default */, 32 * 1024};
     static const size_t k_dict_block_size[] = {4096};
-    const size_t cap = (size_t)zxc_compress_bound(PIN_INPUT_SIZE);
+    const size_t cap = zxc_compress_bound(PIN_INPUT_SIZE);
 
-    uint8_t* const src = (uint8_t*)malloc((size_t)PIN_N_INPUTS * PIN_INPUT_SIZE);
-    uint8_t* const comp = (uint8_t*)malloc(cap);
-    uint8_t* const back = (uint8_t*)malloc(PIN_INPUT_SIZE);
-    uint8_t* const dict = (uint8_t*)malloc(PIN_DICT_CAP);
-    int ok = src && comp && back && dict;
-    if (!ok) printf("  [FAIL] allocation\n");
+    uint8_t* const src = (uint8_t*)test_malloc((size_t)PIN_N_INPUTS * PIN_INPUT_SIZE);
+    uint8_t* const comp = (uint8_t*)test_malloc(cap);
+    uint8_t* const back = (uint8_t*)test_malloc(PIN_INPUT_SIZE);
+    uint8_t* const dict = (uint8_t*)test_malloc(PIN_DICT_CAP);
+    int ok = 1;
 
-    if (ok) {
-        g_pin_rng = 0x5A58432D50494E31ULL;
-        pin_gen_text(src, PIN_INPUT_SIZE);
-        pin_gen_records(src + PIN_INPUT_SIZE, PIN_INPUT_SIZE);
-        pin_gen_mixed(src + 2 * (size_t)PIN_INPUT_SIZE, PIN_INPUT_SIZE);
-    }
+    g_pin_rng = 0x5A58432D50494E31ULL;
+    pin_gen_text(src, PIN_INPUT_SIZE);
+    pin_gen_records(src + PIN_INPUT_SIZE, PIN_INPUT_SIZE);
+    pin_gen_mixed(src + 2 * (size_t)PIN_INPUT_SIZE, PIN_INPUT_SIZE);
 
     // A mismatch does not stop the dictionary pass: one run prints both tables.
     pin_t got[PIN_N_LEVELS];
     ok = ok && pin_pass(src, comp, cap, back, k_block_sizes,
-                        sizeof(k_block_sizes) / sizeof(k_block_sizes[0]), NULL, 0, NULL, got);
+                        sizeof(k_block_sizes) / sizeof(k_block_sizes[0]), NULL, 0, NULL, 0, got);
     int same = ok && pin_check("k_pinned", k_pinned, got);
 
+    // The opt-in split, pinned on its own.
+    ok = ok && pin_pass(src, comp, cap, back, k_block_sizes,
+                        sizeof(k_block_sizes) / sizeof(k_block_sizes[0]), NULL, 0, NULL, 1, got);
+    if (ok) same = pin_check("k_pinned_dspeed", k_pinned_dspeed, got) && same;
+
+#if TEST_HAS_DICT
     // Trained here: its dict_id is in every archive, so the pin covers the
     // trainer too.
     enum { n_samples = PIN_N_INPUTS * PIN_SAMPLES_PER_INPUT };
@@ -207,15 +233,19 @@ int test_encoder_output_pinned(void) {
     }
     uint8_t huf[ZXC_HUF_TABLE_SIZE];
     const int64_t dict_size =
-        ok ? zxc_train_dict(samples, sample_sizes, n_samples, dict, PIN_DICT_CAP) : -1;
-    if (ok && (dict_size <= 0 || zxc_train_dict_huf(samples, sample_sizes, n_samples, dict,
+        ok ? zxc_dict_train_content(samples, sample_sizes, n_samples, dict, PIN_DICT_CAP) : -1;
+    if (ok && (dict_size <= 0 || zxc_dict_train_huf(samples, sample_sizes, n_samples, dict,
                                                     (size_t)dict_size, huf) != ZXC_OK)) {
         printf("  [FAIL] dictionary training (%lld)\n", (long long)dict_size);
         ok = 0;
     }
     ok = ok &&
-         pin_pass(src, comp, cap, back, k_dict_block_size, 1, dict, (size_t)dict_size, huf, got);
+         pin_pass(src, comp, cap, back, k_dict_block_size, 1, dict, (size_t)dict_size, huf, 0, got);
     if (ok) same = pin_check("k_pinned_dict", k_pinned_dict, got) && same;
+#else
+    (void)k_pinned_dict;
+    (void)k_dict_block_size;
+#endif
 
     free(src);
     free(comp);

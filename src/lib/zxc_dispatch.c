@@ -21,11 +21,7 @@
 #include "../../include/zxc_error.h"
 #include "zxc_internal.h"
 
-// ZXC_DISABLE_SIMD => force ZXC_ONLY_DEFAULT so the dispatcher never selects
-// an AVX2/AVX512/NEON variant.
-#if defined(ZXC_DISABLE_SIMD) && !defined(ZXC_ONLY_DEFAULT)
-#define ZXC_ONLY_DEFAULT
-#endif
+// Roles bound to _default (ZXC_ONLY_DEFAULT and the rest): see zxc_build.h.
 
 #if defined(_MSC_VER)
 #include <intrin.h>
@@ -114,6 +110,10 @@ int zxc_decompress_chunk_wrapper_safe_neon32(const zxc_cctx_t* RESTRICT ctx,
 int zxc_compress_chunk_wrapper_default(zxc_cctx_t* RESTRICT ctx, const uint8_t* RESTRICT src,
                                        const size_t src_sz, uint8_t* RESTRICT dst,
                                        const size_t dst_cap, const uint64_t block_index);
+int zxc_compress_chunk_destsize_default(zxc_cctx_t* RESTRICT ctx, const uint8_t* RESTRICT src,
+                                        const size_t src_sz, uint8_t* RESTRICT dst,
+                                        const size_t dst_cap, const uint64_t block_index,
+                                        size_t* RESTRICT consumed);
 
 // Huffman prototypes (variant TUs of zxc_huffman.c). Compressor and decompressor
 // variants bind to the matching suffixed symbol at compile time, so the hot path
@@ -150,10 +150,39 @@ int zxc_compress_chunk_wrapper_avx2(zxc_cctx_t* RESTRICT ctx, const uint8_t* RES
 int zxc_compress_chunk_wrapper_avx512(zxc_cctx_t* RESTRICT ctx, const uint8_t* RESTRICT src,
                                       const size_t src_sz, uint8_t* RESTRICT dst,
                                       const size_t dst_cap, const uint64_t block_index);
+int zxc_compress_chunk_destsize_avx2(zxc_cctx_t* RESTRICT ctx, const uint8_t* RESTRICT src,
+                                     const size_t src_sz, uint8_t* RESTRICT dst,
+                                     const size_t dst_cap, const uint64_t block_index,
+                                     size_t* RESTRICT consumed);
+int zxc_compress_chunk_destsize_avx512(zxc_cctx_t* RESTRICT ctx, const uint8_t* RESTRICT src,
+                                       const size_t src_sz, uint8_t* RESTRICT dst,
+                                       const size_t dst_cap, const uint64_t block_index,
+                                       size_t* RESTRICT consumed);
 #elif defined(__arm__) || defined(_M_ARM)
 int zxc_compress_chunk_wrapper_neon32(zxc_cctx_t* RESTRICT ctx, const uint8_t* RESTRICT src,
                                       const size_t src_sz, uint8_t* RESTRICT dst,
                                       const size_t dst_cap, const uint64_t block_index);
+int zxc_compress_chunk_destsize_neon32(zxc_cctx_t* RESTRICT ctx, const uint8_t* RESTRICT src,
+                                       const size_t src_sz, uint8_t* RESTRICT dst,
+                                       const size_t dst_cap, const uint64_t block_index,
+                                       size_t* RESTRICT consumed);
+#endif
+
+#ifdef ZXC_DISPATCH_ENTROPY
+// Entropy section decoders of the SIMD variants.
+#define ZXC_HUF_DECODE_PROTOTYPES(sfx)                                                           \
+    int zxc_huf_decode_section##sfx(const uint8_t* RESTRICT payload, size_t payload_size,        \
+                                    uint8_t* RESTRICT dst, size_t n, uint8_t* RESTRICT scratch); \
+    int zxc_huf_decode_section_dict##sfx(                                                        \
+        const uint8_t* RESTRICT payload, size_t payload_size, uint8_t* RESTRICT dst, size_t n,   \
+        const zxc_pivco_tree_t* RESTRICT tree, uint8_t* RESTRICT scratch)
+#if defined(__x86_64__) || defined(_M_X64)
+ZXC_HUF_DECODE_PROTOTYPES(_avx2);
+ZXC_HUF_DECODE_PROTOTYPES(_avx512);
+#elif defined(__arm__) || defined(_M_ARM)
+ZXC_HUF_DECODE_PROTOTYPES(_neon32);
+#endif
+#undef ZXC_HUF_DECODE_PROTOTYPES
 #endif
 
 // ============================================================================
@@ -196,6 +225,17 @@ typedef int (*zxc_decompress_func_t)(const zxc_cctx_t* RESTRICT, const uint8_t* 
 /** @brief Function pointer type for the chunk compressor. */
 typedef int (*zxc_compress_func_t)(zxc_cctx_t* RESTRICT, const uint8_t* RESTRICT, const size_t,
                                    uint8_t* RESTRICT, const size_t, const uint64_t);
+#ifdef ZXC_DISPATCH_ENTROPY
+/** @brief Function pointer type for the entropy section decoder. */
+typedef int (*zxc_huf_decode_func_t)(const uint8_t* RESTRICT, size_t, uint8_t* RESTRICT, size_t,
+                                     uint8_t* RESTRICT);
+#ifndef ZXC_NO_DICT
+/** @brief Function pointer type for the shared-table entropy section decoder. */
+typedef int (*zxc_huf_decode_dict_func_t)(const uint8_t* RESTRICT, size_t, uint8_t* RESTRICT,
+                                          size_t, const zxc_pivco_tree_t* RESTRICT,
+                                          uint8_t* RESTRICT);
+#endif
+#endif
 
 #ifndef ZXC_ONLY_DEFAULT
 
@@ -207,8 +247,7 @@ typedef enum {
     ZXC_CPU_GENERIC = 0, /**< @brief Scalar-only fallback.   */
     ZXC_CPU_AVX2 = 1,    /**< @brief x86-64 AVX2 available.  */
     ZXC_CPU_AVX512 = 2,  /**< @brief x86-64 AVX-512F+BW available. */
-    ZXC_CPU_NEON = 3,    /**< @brief ARM NEON available (dedicated variant on 32-bit ARM only;
-                          *          AArch64 baseline, served by _default there). */
+    ZXC_CPU_NEON = 3,    /**< @brief 32-bit ARM NEON available. */
     ZXC_CPU_SSE2 = 4     /**< @brief x86 SSE2 available (no AVX2); x86-64 baseline,
                           *          served by _default (no dedicated variant). */
 } zxc_cpu_feature_t;
@@ -216,8 +255,8 @@ typedef enum {
 /**
  * @brief Probes the running CPU for SIMD support.
  *
- * Uses CPUID on x86-64 (MSVC and GCC/Clang paths), `getauxval` on
- * 32-bit ARM Linux, and compile-time constants on AArch64.
+ * Uses CPUID on x86-64 (MSVC and GCC/Clang paths) and `getauxval` on
+ * 32-bit ARM Linux.
  *
  * @return The highest @ref zxc_cpu_feature_t level supported.
  */
@@ -247,9 +286,9 @@ static zxc_cpu_feature_t zxc_detect_cpu_features(void) {
             const int bmi2 = (regs[1] >> 8) & 1;  // CPUID.7.0:EBX[8]
             if (regs[1] & (1U << 5)) avx2 = 1;
             // AVX512 also needs XCR0[5..7] (opmask/ZMM)
-            if ((regs[1] & (1U << 16)) && (regs[1] & (1U << 30)) && (regs[2] & (1U << 1)) &&
-                (regs[2] & (1U << 6)) && (xcr0 & 0xE0) == 0xE0)
-                avx512 = 1; /* AVX512 tier = F+BW+VBMI+VBMI2, as the variant is built */
+            if ((regs[1] & (1U << 16)) && (regs[1] & (1U << 30)) && (regs[1] & (1U << 31)) &&
+                (regs[2] & (1U << 1)) && (regs[2] & (1U << 6)) && (xcr0 & 0xE0) == 0xE0)
+                avx512 = 1; /* AVX512 tier = F+BW+VL+VBMI+VBMI2, as the variant is built */
             // The AVX2/AVX512 variants are compiled with BMI1/BMI2/LZCNT enabled,
             // so both gates must prove those bits too. LZCNT (ABM) lives in
             // CPUID.80000001H:ECX[5]; that leaf is architectural on x86-64.
@@ -265,10 +304,6 @@ static zxc_cpu_feature_t zxc_detect_cpu_features(void) {
     } else if (sse2) {
         features = ZXC_CPU_SSE2;
     }
-
-#elif defined(__aarch64__) || defined(_M_ARM64)
-    // ARM64 usually guarantees NEON
-    features = ZXC_CPU_NEON;
 
 #elif defined(__arm__) || defined(_M_ARM)
     // ARM32 Runtime detection for Linux
@@ -301,34 +336,81 @@ static zxc_cpu_feature_t zxc_detect_cpu_features(void) {
 
 /**
  * @struct zxc_variant_set_t
- * @brief The three chunk entry points of one ISA variant; adding a tier is one
- *        line here.
+ * @brief The entry points of one ISA tier; adding a tier is one line here.
+ *
+ * A role bound to `_default` holds that symbol in every set.
  *
  * The `_safe` decoder is kept out on purpose: a table entry is a reference the
  * linker cannot prove dead, so every static link would carry its decoders.
  */
 typedef struct {
     zxc_decompress_func_t decompress;
+#ifndef ZXC_NO_DICT
     zxc_decompress_func_t decompress_dict;
+#endif
     zxc_compress_func_t compress;
+#ifdef ZXC_DISPATCH_ENTROPY
+    zxc_huf_decode_func_t huf_decode;
+#ifndef ZXC_NO_DICT
+    zxc_huf_decode_dict_func_t huf_decode_dict;
+#endif
+#endif
 } zxc_variant_set_t;
 
-/** @brief Defines the constant variant set of suffix @p sfx. */
-#define ZXC_VARIANT_SET(sfx)                                                                    \
-    static const zxc_variant_set_t zxc_variants##sfx = {zxc_decompress_chunk_wrapper##sfx,      \
-                                                        zxc_decompress_chunk_wrapper_dict##sfx, \
-                                                        zxc_compress_chunk_wrapper##sfx}
+#define ZXC_GLUE_IMPL(a, b) a##b
+#define ZXC_GLUE(a, b) ZXC_GLUE_IMPL(a, b)
+
+/** @brief Suffix of a role in the set of tier @p sfx. */
+#ifdef ZXC_LZ_DECODER_DEFAULT
+#define ZXC_DEC_SFX(sfx) _default
+#else
+#define ZXC_DEC_SFX(sfx) sfx
+#endif
+#ifdef ZXC_ENCODER_DEFAULT
+#define ZXC_ENC_SFX(sfx) _default
+#else
+#define ZXC_ENC_SFX(sfx) sfx
+#endif
+
+#ifndef ZXC_NO_DICT
+#define ZXC_VARIANT_DICT(sfx) \
+    .decompress_dict = ZXC_GLUE(zxc_decompress_chunk_wrapper_dict, ZXC_DEC_SFX(sfx)),
+#else
+#define ZXC_VARIANT_DICT(sfx)
+#endif
+
+#if defined(ZXC_DISPATCH_ENTROPY) && !defined(ZXC_NO_DICT)
+#define ZXC_VARIANT_HUF(sfx) \
+    .huf_decode = zxc_huf_decode_section##sfx, .huf_decode_dict = zxc_huf_decode_section_dict##sfx,
+#elif defined(ZXC_DISPATCH_ENTROPY)
+#define ZXC_VARIANT_HUF(sfx) .huf_decode = zxc_huf_decode_section##sfx,
+#else
+#define ZXC_VARIANT_HUF(sfx)
+#endif
+
+/** @brief Defines the constant variant set of tier @p sfx. */
+#define ZXC_VARIANT_SET(sfx)                                                    \
+    static const zxc_variant_set_t zxc_variants##sfx = {                        \
+        .decompress = ZXC_GLUE(zxc_decompress_chunk_wrapper, ZXC_DEC_SFX(sfx)), \
+        .compress = ZXC_GLUE(zxc_compress_chunk_wrapper, ZXC_ENC_SFX(sfx)),     \
+        ZXC_VARIANT_DICT(sfx) ZXC_VARIANT_HUF(sfx)}
 
 ZXC_VARIANT_SET(_default);
 #ifndef ZXC_ONLY_DEFAULT
 #if defined(__x86_64__) || defined(_M_X64)
 ZXC_VARIANT_SET(_avx2);
+#ifndef ZXC_NO_AVX512
 ZXC_VARIANT_SET(_avx512);
+#endif
 #elif defined(__arm__) || defined(_M_ARM)
 ZXC_VARIANT_SET(_neon32);
 #endif
 #endif
 #undef ZXC_VARIANT_SET
+#undef ZXC_VARIANT_HUF
+#undef ZXC_VARIANT_DICT
+#undef ZXC_ENC_SFX
+#undef ZXC_DEC_SFX
 
 #ifdef ZXC_ONLY_DEFAULT
 /** @brief The variant set in use: `_default`, bound at compile time. */
@@ -345,14 +427,16 @@ static ZXC_ALWAYS_INLINE const zxc_variant_set_t* zxc_variants(void) {
 static const zxc_variant_set_t* zxc_select_variants(void) {
     const zxc_cpu_feature_t cpu = zxc_detect_cpu_features();
 #if defined(__x86_64__) || defined(_M_X64)
+#ifdef ZXC_NO_AVX512
+    if (cpu == ZXC_CPU_AVX512 || cpu == ZXC_CPU_AVX2) return &zxc_variants_avx2;
+#else
     if (cpu == ZXC_CPU_AVX512) return &zxc_variants_avx512;
     if (cpu == ZXC_CPU_AVX2) return &zxc_variants_avx2;
+#endif
 #elif defined(__arm__) || defined(_M_ARM)
     // 32-bit ARM: the only arch with a real runtime NEON probe (getauxval).
     // cppcheck-suppress knownConditionTrueFalse
     if (cpu == ZXC_CPU_NEON) return &zxc_variants_neon32;
-#else
-    (void)cpu;
 #endif
     return &zxc_variants_default;
 }
@@ -387,7 +471,7 @@ static ZXC_ALWAYS_INLINE const zxc_variant_set_t* zxc_variants(void) {
 }
 #endif  // ZXC_ONLY_DEFAULT
 
-#ifdef ZXC_ONLY_DEFAULT
+#ifdef ZXC_LZ_DECODER_DEFAULT
 /** @brief The `_safe` decoder in use: `_default`, bound at compile time. */
 static ZXC_ALWAYS_INLINE zxc_decompress_func_t zxc_decompress_safe_variant(void) {
     return zxc_decompress_chunk_wrapper_safe_default;
@@ -402,12 +486,12 @@ static ZXC_COLD ZXC_NOINLINE zxc_decompress_func_t zxc_decompress_safe_resolve(v
     const zxc_variant_set_t* v = zxc_variants();
     zxc_decompress_func_t f = zxc_decompress_chunk_wrapper_safe_default;
 #if defined(__x86_64__) || defined(_M_X64)
+#ifndef ZXC_NO_AVX512
     if (v == &zxc_variants_avx512) f = zxc_decompress_chunk_wrapper_safe_avx512;
+#endif
     if (v == &zxc_variants_avx2) f = zxc_decompress_chunk_wrapper_safe_avx2;
 #elif defined(__arm__) || defined(_M_ARM)
     if (v == &zxc_variants_neon32) f = zxc_decompress_chunk_wrapper_safe_neon32;
-#else
-    (void)v;
 #endif
 #if ZXC_USE_C11_ATOMICS
     atomic_store_explicit(&zxc_decompress_safe_ptr, f, memory_order_release);
@@ -428,7 +512,7 @@ static ZXC_ALWAYS_INLINE zxc_decompress_func_t zxc_decompress_safe_variant(void)
     if (UNLIKELY(!f)) f = zxc_decompress_safe_resolve();
     return f;
 }
-#endif  // ZXC_ONLY_DEFAULT
+#endif  // ZXC_LZ_DECODER_DEFAULT
 
 /** @brief Public decompression dispatcher. */
 int zxc_decompress_chunk_wrapper(const zxc_cctx_t* RESTRICT ctx, const uint8_t* RESTRICT src,
@@ -438,8 +522,13 @@ int zxc_decompress_chunk_wrapper(const zxc_cctx_t* RESTRICT ctx, const uint8_t* 
     // loop) routes to the dict variant only when a dictionary is active, so the
     // no-dict path runs the dict-free chunk wrapper (identical codegen to main).
     const zxc_variant_set_t* v = zxc_variants();
+#ifdef ZXC_NO_DICT
+    // dict_size is always 0.
+    return v->decompress(ctx, src, src_sz, dst, dst_cap, block_index);
+#else
     return (ctx->dict_size ? v->decompress_dict : v->decompress)(ctx, src, src_sz, dst, dst_cap,
                                                                  block_index);
+#endif
 }
 
 /**
@@ -468,6 +557,36 @@ int zxc_compress_chunk_wrapper(zxc_cctx_t* RESTRICT ctx, const uint8_t* RESTRICT
     return zxc_variants()->compress(ctx, src, src_sz, dst, dst_cap, block_index);
 }
 
+/**
+ * @brief Fixed-output compression dispatcher. Kept out of zxc_variant_set_t, like
+ *        the `_safe` decoder, so that only zxc_compress_block_destsize() links it.
+ */
+int zxc_compress_chunk_destsize(zxc_cctx_t* RESTRICT ctx, const uint8_t* RESTRICT src,
+                                const size_t src_sz, uint8_t* RESTRICT dst, const size_t dst_cap,
+                                const uint64_t block_index, size_t* RESTRICT consumed) {
+#if !defined(ZXC_ONLY_DEFAULT) && !defined(ZXC_ENCODER_DEFAULT)
+    const zxc_variant_set_t* const v = zxc_variants();
+#if defined(__x86_64__) || defined(_M_X64)
+#ifndef ZXC_NO_AVX512
+    if (v == &zxc_variants_avx512)
+        return zxc_compress_chunk_destsize_avx512(ctx, src, src_sz, dst, dst_cap, block_index,
+                                                  consumed);
+#endif
+    if (v == &zxc_variants_avx2)
+        return zxc_compress_chunk_destsize_avx2(ctx, src, src_sz, dst, dst_cap, block_index,
+                                                consumed);
+#elif defined(__arm__) || defined(_M_ARM)
+    if (v == &zxc_variants_neon32)
+        return zxc_compress_chunk_destsize_neon32(ctx, src, src_sz, dst, dst_cap, block_index,
+                                                  consumed);
+#else
+    (void)v;
+#endif
+#endif
+    return zxc_compress_chunk_destsize_default(ctx, src, src_sz, dst, dst_cap, block_index,
+                                               consumed);
+}
+
 // ============================================================================
 // HUFFMAN TRAMPOLINES
 // ============================================================================
@@ -481,6 +600,7 @@ int zxc_compress_chunk_wrapper(zxc_cctx_t* RESTRICT ctx, const uint8_t* RESTRICT
 //
 // These thin wrappers exist only for tests and external callers that link
 // against the un-suffixed names. They forward to the default (scalar) variant.
+// With ZXC_DISPATCH_ENTROPY, the two section decoders dispatch per CPU instead.
 /**
  * @brief Build length-limited per-symbol Huffman code lengths from frequencies.
  *
@@ -506,7 +626,11 @@ int zxc_huf_encode_section(const uint8_t* RESTRICT literals, const size_t n_lite
 
 int zxc_huf_decode_section(const uint8_t* RESTRICT payload, const size_t payload_size,
                            uint8_t* RESTRICT dst, const size_t n, uint8_t* RESTRICT scratch) {
+#ifdef ZXC_DISPATCH_ENTROPY
+    return zxc_variants()->huf_decode(payload, payload_size, dst, n, scratch);
+#else
     return zxc_huf_decode_section_default(payload, payload_size, dst, n, scratch);
+#endif
 }
 
 int zxc_huf_encode_section_dict(const uint8_t* RESTRICT literals, const size_t n_literals,
@@ -521,7 +645,11 @@ int zxc_huf_encode_section_dict(const uint8_t* RESTRICT literals, const size_t n
 int zxc_huf_decode_section_dict(const uint8_t* RESTRICT payload, const size_t payload_size,
                                 uint8_t* RESTRICT dst, const size_t n,
                                 const zxc_pivco_tree_t* RESTRICT tree, uint8_t* RESTRICT scratch) {
+#if defined(ZXC_DISPATCH_ENTROPY) && !defined(ZXC_NO_DICT)
+    return zxc_variants()->huf_decode_dict(payload, payload_size, dst, n, tree, scratch);
+#else
     return zxc_huf_decode_section_dict_default(payload, payload_size, dst, n, tree, scratch);
+#endif
 }
 
 size_t zxc_huf_calc_size_dict(const uint32_t* RESTRICT freq, const uint8_t* RESTRICT code_len,
@@ -566,9 +694,9 @@ int zxc_huf_unpack_lengths(const uint8_t* RESTRICT in, uint8_t* RESTRICT code_le
  */
 static int64_t zxc_write_empty_frame(uint8_t* RESTRICT dst, const size_t dst_capacity,
                                      const size_t block_size, const int checksum_enabled,
-                                     const uint32_t did, const int seekable) {
-    const int h =
-        zxc_write_file_header(dst, dst_capacity, block_size, checksum_enabled, did, seekable);
+                                     const int has_dict, const uint32_t did, const int seekable) {
+    const int h = zxc_write_file_header(dst, dst_capacity, block_size, checksum_enabled, has_dict,
+                                        did, seekable);
     if (UNLIKELY(h < 0)) return h;
     size_t off = (size_t)h;
 
@@ -633,163 +761,19 @@ static int64_t zxc_write_seek_table_from_blocks(uint8_t* RESTRICT dst, const siz
     return (int64_t)(p - dst);
 }
 
-/**
- * @brief Compresses an entire buffer in one call.
- *
- * Manages context allocation internally, loops over blocks and writes the
- * file header / EOF block / footer.
- */
-// cppcheck-suppress unusedFunction
-int64_t zxc_compress(const void* RESTRICT src, const size_t src_size, void* RESTRICT dst,
-                     const size_t dst_capacity, const zxc_compress_opts_t* opts) {
-    if (UNLIKELY(!dst || dst_capacity == 0 || (src_size > 0 && !src))) return ZXC_ERROR_NULL_INPUT;
-
-    const int checksum_enabled = opts ? opts->checksum_enabled : 0;
-    const int seekable = opts ? opts->seekable : 0;
-    const int level = ZXC_OPTS_LEVEL(opts, ZXC_LEVEL_DEFAULT);
-    const size_t block_size = ZXC_OPTS_BLOCK_SIZE(opts, ZXC_BLOCK_SIZE_DEFAULT);
-    const uint8_t* dict = opts ? (const uint8_t*)opts->dict : NULL;
-    const size_t dict_size = ZXC_OPTS_DICT_SIZE(opts);
-    const uint8_t* dict_huf = ZXC_OPTS_DICT_HUF(opts);
-
-    if (UNLIKELY(dict_size > ZXC_DICT_SIZE_MAX)) return ZXC_ERROR_DICT_TOO_LARGE;
-    if (UNLIKELY(!zxc_validate_block_size(block_size))) return ZXC_ERROR_BAD_BLOCK_SIZE;
-
-    const uint32_t did = (dict && dict_size > 0) ? zxc_dict_id(dict, dict_size, dict_huf) : 0;
-
-    if (UNLIKELY(src_size == 0))
-        return zxc_write_empty_frame((uint8_t*)dst, dst_capacity, block_size, checksum_enabled, did,
-                                     seekable);
-
-    const uint8_t* ip = (const uint8_t*)src;
-    uint8_t* op = (uint8_t*)dst;
-    const uint8_t* op_start = op;
-    const uint8_t* op_end = op + dst_capacity;
-    zxc_cctx_t ctx;
-
-    const size_t eff_chunk =
-        dict_size > 0 ? zxc_block_size_ceil(dict_size + block_size) : block_size;
-    // LCOV_EXCL_START
-    if (UNLIKELY(zxc_cctx_init(&ctx, eff_chunk, 1, level, checksum_enabled, dict_size) != ZXC_OK))
-        return ZXC_ERROR_MEMORY;
-    // LCOV_EXCL_STOP
-    if (UNLIKELY(zxc_cctx_attach_dict_huf(&ctx, dict_huf) != ZXC_OK)) {
-        // LCOV_EXCL_START
-        zxc_cctx_free(&ctx);
-        return ZXC_ERROR_CORRUPT_DATA;
-        // LCOV_EXCL_STOP
-    }
-
-    // Dict input buffer: [dict_content | block_data] for the encoder, carved
-    // into the cctx workspace (NULL when no dictionary is active).
-    uint8_t* const dict_input = ctx.dict_buffer;
-    if (dict_input) ZXC_MEMCPY(dict_input, dict, dict_size);
-
-    const int h_val = zxc_write_file_header(op, (size_t)(op_end - op), block_size, checksum_enabled,
-                                            did, seekable);
-    // LCOV_EXCL_START
-    if (UNLIKELY(h_val < 0)) {
-        zxc_cctx_free(&ctx);
-        return h_val;
-    }
-    // LCOV_EXCL_STOP
-    op += h_val;
-
-    // Seekable: one compressed size per block, at most block_count + 1 of them.
-    uint32_t* seek_comp = NULL;
-    uint64_t seek_count = 0;
-    if (seekable) {
-        const size_t block_count = src_size / block_size;
-        if (UNLIKELY(block_count + 2 > SIZE_MAX / sizeof(uint32_t))) {
-            // LCOV_EXCL_START
-            zxc_cctx_free(&ctx);
-            return ZXC_ERROR_BAD_BLOCK_SIZE;
-            // LCOV_EXCL_STOP
-        }
-        seek_comp = (uint32_t*)ZXC_MALLOC((block_count + 2) * sizeof(uint32_t));
-        // LCOV_EXCL_START
-        if (UNLIKELY(!seek_comp)) {
-            zxc_cctx_free(&ctx);
-            return ZXC_ERROR_MEMORY;
-        }
-        // LCOV_EXCL_STOP
-    }
-
-    uint64_t digest = 0;
-    size_t pos = 0;
-    for (uint64_t bi = 0; pos < src_size; bi++) {
-        const size_t chunk_len = (src_size - pos > block_size) ? block_size : (src_size - pos);
-        const size_t rem_cap = (size_t)(op_end - op);
-
-        int res;
-        if (dict_input) {
-            ZXC_MEMCPY(dict_input + dict_size, ip + pos, chunk_len);
-            res = zxc_compress_chunk_wrapper(&ctx, dict_input, dict_size + chunk_len, op, rem_cap,
-                                             bi);
-        } else {
-            res = zxc_compress_chunk_wrapper(&ctx, ip + pos, chunk_len, op, rem_cap, bi);
-        }
-        if (UNLIKELY(res < 0)) {
-            ZXC_FREE(seek_comp);
-            zxc_cctx_free(&ctx);
-            return res;
-        }
-
-        // Seekable: record compressed block size
-        if (seekable) seek_comp[seek_count++] = (uint32_t)res;
-        if (checksum_enabled && LIKELY(res >= ZXC_BLOCK_CHECKSUM_SIZE))
-            digest = zxc_digest_combine(digest, zxc_le32(op + res - ZXC_BLOCK_CHECKSUM_SIZE));
-
-        op += res;
-        pos += chunk_len;
-    }
-
-    zxc_cctx_free(&ctx);
-
-    // Write EOF Block
-    const size_t rem_cap = (size_t)(op_end - op);
-    const zxc_block_header_t eof_bh = {
-        .block_type = ZXC_BLOCK_EOF, .block_flags = 0, .reserved = 0, .comp_size = 0};
-    const int eof_val = zxc_write_block_header(op, rem_cap, &eof_bh);
-    // LCOV_EXCL_START
-    if (UNLIKELY(eof_val < 0)) {
-        ZXC_FREE(seek_comp);
-        return eof_val;
-    }
-    // LCOV_EXCL_STOP
-    op += eof_val;
-
-    // Seekable: write seek table between EOF block and footer
-    if (seekable) {
-        const size_t st_cap = (size_t)(op_end - op);
-        const int64_t st_val = zxc_write_seek_table(op, st_cap, seek_comp, seek_count);
-        ZXC_FREE(seek_comp);
-        if (UNLIKELY(st_val < 0)) return st_val;  // LCOV_EXCL_LINE
-        op += st_val;
-    }
-
-    const int footer_val = zxc_write_file_footer(
-        op, (size_t)(op_end - op), (uint64_t)(op - op_start), src_size, digest, checksum_enabled);
-    if (UNLIKELY(footer_val < 0)) return footer_val;  // LCOV_EXCL_LINE
-    op += footer_val;
-
-    return (int64_t)(op - op_start);
-}
-
 // One-shot decode for zxc_decompress and the no-destination probe.
 static int64_t zxc_decompress_oneshot(const uint8_t* src, size_t src_size, uint8_t* dst,
-                                      size_t dst_capacity, const zxc_decompress_opts_t* opts);
+                                      size_t dst_capacity, const zxc_dparams_t* opts);
 
 // The frame walk behind every buffer decode, in place when @p inplace is set.
 static int64_t zxc_dctx_decode_frame(zxc_dctx* dctx, const uint8_t* src, size_t src_size,
-                                     uint8_t* dst, size_t dst_capacity,
-                                     const zxc_decompress_opts_t* opts, int inplace,
-                                     size_t* frame_end);
+                                     uint8_t* dst, size_t dst_capacity, const zxc_dparams_t* opts,
+                                     int inplace, size_t* frame_end);
 
 // The container walk: frames back to back.
 static int64_t zxc_dctx_decode_container(zxc_dctx* dctx, const uint8_t* src, size_t src_size,
                                          uint8_t* dst, size_t dst_capacity,
-                                         const zxc_decompress_opts_t* opts);
+                                         const zxc_dparams_t* opts);
 
 /**
  * @brief Validates a frame without decoding it: the check of
@@ -818,7 +802,7 @@ static int zxc_buffer_frame_info(const uint8_t* src, const size_t src_size, zxc_
  * than by keeping a second copy of the checks in step.
  */
 static int64_t zxc_probe_without_dst(const uint8_t* RESTRICT src, const size_t src_size,
-                                     const zxc_decompress_opts_t* opts,
+                                     const zxc_dparams_t* opts,
                                      const zxc_container_info_t* scanned) {
     // Only an empty archive succeeds without a buffer. @p scanned: the caller's walk, if any.
     zxc_container_info_t info;
@@ -831,26 +815,6 @@ static int64_t zxc_probe_without_dst(const uint8_t* RESTRICT src, const size_t s
     if (scanned->dsize != 0) return ZXC_ERROR_DST_TOO_SMALL;
     uint8_t probe_dst[1];
     return zxc_decompress_oneshot(src, src_size, probe_dst, 0, opts);
-}
-
-/**
- * @brief Decompresses an entire buffer in one call.
- *
- * Validates the file header, loops over compressed blocks and checks the
- * footer size.
- */
-// cppcheck-suppress unusedFunction
-int64_t zxc_decompress(const void* RESTRICT src, const size_t src_size, void* RESTRICT dst,
-                       const size_t dst_capacity, const zxc_decompress_opts_t* opts) {
-    if (UNLIKELY(!src || (!dst && dst_capacity != 0))) return ZXC_ERROR_NULL_INPUT;
-    if (UNLIKELY(ZXC_OPTS_DICT_SIZE(opts) > ZXC_DICT_SIZE_MAX)) return ZXC_ERROR_DICT_TOO_LARGE;
-    if (UNLIKELY(src_size < ZXC_FRAME_MIN_SIZE))
-        return zxc_short_input_verdict((const uint8_t*)src, src_size);
-
-    if (UNLIKELY(!dst || dst_capacity == 0))
-        return zxc_probe_without_dst(src, src_size, opts, NULL);
-
-    return zxc_decompress_oneshot((const uint8_t*)src, src_size, (uint8_t*)dst, dst_capacity, opts);
 }
 
 /**
@@ -977,13 +941,11 @@ size_t zxc_decompress_inplace_bound(const void* src, const size_t src_size) {
  * @param[in]  buffer          Caller buffer holding the flush-right archive.
  * @param[in]  buffer_capacity Total size of @p buffer.
  * @param[in]  comp_size       Size of the archive.
- * @param[in]  opts            Decompression options, or NULL.
  * @param[out] comp            Start of the archive inside @p buffer.
  * @return ZXC_OK, or a negative @ref zxc_error_t.
  */
 static int zxc_inplace_prepare(const void* buffer, const size_t buffer_capacity,
-                               const size_t comp_size, const zxc_decompress_opts_t* opts,
-                               const uint8_t** comp) {
+                               const size_t comp_size, const uint8_t** comp) {
     if (UNLIKELY(!buffer || comp_size < ZXC_FRAME_MIN_SIZE || comp_size > buffer_capacity))
         return ZXC_ERROR_NULL_INPUT;
     const uint8_t* const c = (const uint8_t*)buffer + (buffer_capacity - comp_size);
@@ -997,30 +959,8 @@ static int zxc_inplace_prepare(const void* buffer, const size_t buffer_capacity,
     /* The check above sizes the buffer against the payload, this one against the
      * archive where it lies: block 0 starts a full block clear. */
     if (UNLIKELY((uint64_t)(buffer_capacity - comp_size) < floor)) return ZXC_ERROR_DST_TOO_SMALL;
-    if (UNLIKELY(ZXC_OPTS_DICT_SIZE(opts) > ZXC_DICT_SIZE_MAX)) return ZXC_ERROR_DICT_TOO_LARGE;
     *comp = c;
     return ZXC_OK;
-}
-
-/**
- * @brief Decompresses in place, inside a single caller-owned buffer.
- *
- * Public API; full contract in @c zxc_buffer.h. Same walk as
- * @ref zxc_decompress_inplace_dctx, on a context created for the call once the
- * buffer checks have passed.
- */
-// cppcheck-suppress unusedFunction
-int64_t zxc_decompress_inplace(void* buffer, const size_t buffer_capacity, const size_t comp_size,
-                               const zxc_decompress_opts_t* opts) {
-    const uint8_t* comp = NULL;
-    const int rc = zxc_inplace_prepare(buffer, buffer_capacity, comp_size, opts, &comp);
-    if (UNLIKELY(rc != ZXC_OK)) return rc;
-    zxc_dctx* const dctx = zxc_create_dctx();
-    if (UNLIKELY(!dctx)) return ZXC_ERROR_MEMORY;  // LCOV_EXCL_LINE
-    const int64_t res = zxc_dctx_decode_frame(dctx, comp, comp_size, (uint8_t*)buffer,
-                                              buffer_capacity, opts, 1, NULL);
-    zxc_free_dctx(dctx);
-    return res;
 }
 
 /**
@@ -1054,6 +994,21 @@ uint32_t zxc_get_dict_id(const void* src, const size_t src_size) {
 }
 
 /**
+ * @brief Tells whether an archive requires a dictionary, from its header.
+ *
+ * Public API; see @c zxc_buffer.h.
+ */
+// cppcheck-suppress unusedFunction
+int zxc_requires_dict(const void* src, const size_t src_size) {
+    if (UNLIKELY(!src)) return ZXC_ERROR_NULL_INPUT;
+    size_t chunk = 0;  // asked for so the block size code is checked too
+    int has_dict = 0;
+    const int rc =
+        zxc_read_file_header((const uint8_t*)src, src_size, &chunk, NULL, &has_dict, NULL, NULL);
+    return rc != ZXC_OK ? rc : has_dict;
+}
+
+/**
  * @brief Reads a frame's header and footer, without decoding.
  *
  * Public API; see @c zxc_buffer.h.
@@ -1080,7 +1035,7 @@ int zxc_get_last_frame_info(const void* src, const size_t src_size, zxc_frame_in
     const zxc_scan_src_t scan = zxc_scan_src_mem((const uint8_t*)src, src_size);
     zxc_frame_info_t got;
     uint64_t start = 0;
-    const int rc = zxc_scan_frame(&scan, src_size, &start, &got, NULL);
+    const int rc = zxc_scan_frame(&scan, src_size, &start, &got, NULL, NULL);
     if (rc == ZXC_OK) zxc_frame_info_copy(info, info_size, &got);
     return rc;
 }
@@ -1100,16 +1055,71 @@ typedef struct {
     int level;
     int checksum;
     int seekable;
+    uint8_t split_budget_pct; /* ZXC_C_FAVOR_DECODE_SPEED, 0 = off */
     size_t block_size;
 } zxc_cctx_opts_t;
 
 /**
  * @brief Opaque reusable compression context (public handle @ref zxc_cctx).
  *
- * Wraps one internal @ref zxc_cctx_t plus the sticky options and bookkeeping
- * needed to reuse buffers across calls and re-init only when the block size
- * changes.
+ * Wraps one internal @ref zxc_cctx_t plus the parameters in force and the
+ * bookkeeping needed to reuse buffers across calls and re-init only when the
+ * block size changes.
  */
+/** @brief A context's own copy of the dictionary attached to it. */
+typedef struct {
+    uint8_t* data; /* heap copy; NULL when none is attached */
+    size_t size;
+    uint8_t huf[ZXC_HUF_TABLE_SIZE]; /* copy of the shared table, when has_huf */
+    int has_huf;
+    uint64_t gen; /* bumped on every change, never reused; 0 = never set */
+} zxc_dict_copy_t;
+
+/**
+ * @brief Replaces the copy with @p dict; a NULL or empty @p dict detaches.
+ *
+ * The previous copy survives a refused call, so the parameter keeps its value.
+ */
+static int zxc_dict_copy_set(zxc_dict_copy_t* c, const void* dict, const size_t dict_size,
+                             const void* dict_huf) {
+    uint8_t* copy = NULL;
+    if (dict && dict_size > 0) {
+        if (UNLIKELY(dict_size > ZXC_DICT_SIZE_MAX)) return ZXC_ERROR_DICT_TOO_LARGE;
+        copy = (uint8_t*)ZXC_MALLOC(dict_size);
+        if (UNLIKELY(!copy)) return ZXC_ERROR_MEMORY;  // LCOV_EXCL_LINE
+        ZXC_MEMCPY(copy, dict, dict_size);
+        if (dict_huf) ZXC_MEMCPY(c->huf, dict_huf, ZXC_HUF_TABLE_SIZE);
+    }
+    ZXC_FREE(c->data);
+    c->data = copy;
+    c->size = copy ? dict_size : 0;
+    c->has_huf = copy && dict_huf;
+    c->gen++;
+    return ZXC_OK;
+}
+
+/**
+ * @brief Generation of @p dict when it is @p c's copy, else 0 (unknown).
+ *
+ * The bytes behind a given generation never change, so a buffer tagged with it
+ * still holds them.
+ */
+static uint64_t zxc_dict_copy_gen(const zxc_dict_copy_t* c, const void* dict,
+                                  const size_t dict_size) {
+    return (dict && dict == c->data && dict_size == c->size) ? c->gen : 0;
+}
+
+/**
+ * @brief Places @p dict at the start of @c ctx->dict_buffer, unless @p gen
+ *        says it is already there. Neither encoding nor decoding writes the prefix.
+ */
+static void zxc_dict_buffer_load(zxc_cctx_t* RESTRICT ctx, const void* RESTRICT dict,
+                                 const size_t dict_size, const uint64_t gen) {
+    if (gen != 0 && ctx->dict_buffer_gen == gen) return;
+    ZXC_MEMCPY(ctx->dict_buffer, dict, dict_size);
+    ctx->dict_buffer_gen = gen;
+}
+
 struct zxc_cctx_s {
     zxc_cctx_t inner;                      /* existing internal context */
     int initialized;                       /* 1 if inner has live allocations */
@@ -1117,10 +1127,10 @@ struct zxc_cctx_s {
                                               1 = caller-supplied static workspace (no-op free,
                                               block_size pinned at init) */
     size_t last_block_size;                /* block size used for last init */
-    size_t base_block_size;                /* creation block_size, used for a zero one */
-    zxc_cctx_opts_t sticky;                /* last successful call; NULL opts reuses it */
+    zxc_cparams_t params;                  /* in force; see zxc_cctx_set_param() */
+    zxc_dict_copy_t dict_copy;             /* what params.dict / dict_huf point into */
+    int init_level;                        /* level a static workspace was carved for */
     int huf_cached;                        /* inner carries the table below */
-    int base_level;                        /* creation level, used for a zero one */
     uint8_t huf_cache[ZXC_HUF_TABLE_SIZE]; /* last table attached */
 };
 
@@ -1148,46 +1158,184 @@ static int zxc_ctx_sync_dict_huf(zxc_cctx_t* RESTRICT inner, uint8_t* RESTRICT c
     return ZXC_OK;
 }
 
-/** @brief Creation options, library defaults for NULL or zero fields. */
-static zxc_cctx_opts_t zxc_cctx_base(const zxc_compress_opts_t* opts) {
-    return (zxc_cctx_opts_t){.level = ZXC_OPTS_LEVEL(opts, ZXC_LEVEL_DEFAULT),
-                             .checksum = opts ? opts->checksum_enabled : 0,
-                             .seekable = opts ? opts->seekable : 0,
-                             .block_size = ZXC_OPTS_BLOCK_SIZE(opts, ZXC_BLOCK_SIZE_DEFAULT)};
+/** @brief Per-call options of a context; its level and block size are always
+ *         resolved and in range (setters, defaults, static init). */
+static zxc_cctx_opts_t zxc_cparams_resolve(const zxc_cparams_t* p) {
+    return (zxc_cctx_opts_t){.level = p->level,
+                             .checksum = p->checksum_enabled,
+                             .seekable = p->seekable,
+                             .split_budget_pct = (uint8_t)p->favor_decode_speed,
+                             .block_size = p->block_size};
 }
 
-/** @brief NULL reuses the sticky options; a zero field means the creation value. */
-static zxc_cctx_opts_t zxc_cctx_resolve(const zxc_cctx* cctx, const zxc_compress_opts_t* opts) {
-    if (!opts) return cctx->sticky;
-    return (zxc_cctx_opts_t){.level = ZXC_OPTS_LEVEL(opts, cctx->base_level),
-                             .checksum = opts->checksum_enabled,
-                             .seekable = opts->seekable,
-                             .block_size = ZXC_OPTS_BLOCK_SIZE(opts, cctx->base_block_size)};
+/** @brief The parameters every public context starts from. */
+static zxc_cparams_t zxc_cparams_defaults(void) {
+    return (zxc_cparams_t){.level = ZXC_LEVEL_DEFAULT, .block_size = ZXC_BLOCK_SIZE_DEFAULT};
 }
 
-zxc_cctx* zxc_create_cctx(const zxc_compress_opts_t* opts) {
+zxc_cctx* zxc_create_cctx(void) {
     zxc_cctx* const cctx = (zxc_cctx*)ZXC_CALLOC(1, sizeof(zxc_cctx));
     if (UNLIKELY(!cctx)) return NULL;  // LCOV_EXCL_LINE
+    cctx->params = zxc_cparams_defaults();
+    cctx->init_level = ZXC_LEVEL_DEFAULT;
+    return cctx;
+}
 
-    const zxc_cctx_opts_t o = zxc_cctx_base(opts);
-    cctx->base_level = o.level;
-    cctx->base_block_size = o.block_size;
-    cctx->sticky = o;
+const zxc_cparams_t* zxc_cctx_params(const zxc_cctx* cctx) { return &cctx->params; }
 
-    if (opts) {
-        // LCOV_EXCL_START
-        if (UNLIKELY(!zxc_validate_block_size(o.block_size) ||
-                     zxc_cctx_init(&cctx->inner, o.block_size, 1, o.level, o.checksum, 0) !=
-                         ZXC_OK)) {
-            ZXC_FREE(cctx);
-            return NULL;
-        }
-        // LCOV_EXCL_STOP
-        cctx->last_block_size = o.block_size;
-        cctx->initialized = 1;
+int zxc_cparam_bounds(const zxc_cparam_t param, int64_t* min, int64_t* max) {
+    int64_t lo, hi;
+    switch (param) {
+        case ZXC_C_LEVEL:
+            lo = ZXC_LEVEL_FASTEST;
+            hi = ZXC_LEVEL_ULTRA;
+            break;
+        case ZXC_C_BLOCK_SIZE:
+            lo = ZXC_BLOCK_SIZE_MIN;
+            hi = ZXC_BLOCK_SIZE_MAX;
+            break;
+        case ZXC_C_THREADS:
+            lo = 0;
+            hi = ZXC_MAX_THREADS;
+            break;
+        case ZXC_C_CHECKSUM:
+        case ZXC_C_SEEKABLE:
+            lo = 0;
+            hi = 1;
+            break;
+        case ZXC_C_FAVOR_DECODE_SPEED:
+            lo = 1;
+            hi = ZXC_FAVOR_DECODE_SPEED_MAX;
+            break;
+        default:
+            return ZXC_ERROR_BAD_PARAM;
+    }
+    if (min) *min = lo;
+    if (max) *max = hi;
+    return ZXC_OK;
+}
+
+/**
+ * @brief Sets one compression parameter.
+ *
+ * Public API; see @c zxc_buffer.h. Zero restores the default; any other value
+ * must sit within zxc_cparam_bounds(). A static context refuses what its
+ * workspace cannot hold, so the error comes here, not on the next call.
+ */
+int zxc_cctx_set_param(zxc_cctx* cctx, const zxc_cparam_t param, const int64_t value) {
+    if (UNLIKELY(!cctx)) return ZXC_ERROR_NULL_INPUT;
+    int64_t lo, hi;
+    const int rc = zxc_cparam_bounds(param, &lo, &hi);
+    if (UNLIKELY(rc != ZXC_OK)) return rc;
+    if (value != 0 && (value < lo || value > hi)) {
+        if (param == ZXC_C_LEVEL) return ZXC_ERROR_BAD_LEVEL;
+        return param == ZXC_C_BLOCK_SIZE ? ZXC_ERROR_BAD_BLOCK_SIZE : ZXC_ERROR_BAD_PARAM;
     }
 
-    return cctx;
+    zxc_cparams_t* const p = &cctx->params;
+    switch (param) {
+        case ZXC_C_LEVEL: {
+            // 0 restores the default: on a static workspace, the pinned level.
+            const int level = value != 0             ? (int)value
+                              : cctx->owns_workspace ? cctx->init_level
+                                                     : ZXC_LEVEL_DEFAULT;
+            // A static workspace carved below the optimal-parser tier cannot grow into it.
+            if (UNLIKELY(cctx->owns_workspace && level >= ZXC_LEVEL_DENSITY &&
+                         !cctx->inner.opt_scratch))
+                return ZXC_ERROR_BAD_LEVEL;
+            p->level = level;
+            break;
+        }
+        case ZXC_C_BLOCK_SIZE: {
+            const size_t block_size = value != 0             ? (size_t)value
+                                      : cctx->owns_workspace ? cctx->last_block_size
+                                                             : ZXC_BLOCK_SIZE_DEFAULT;
+            if (UNLIKELY(!zxc_validate_block_size(block_size))) return ZXC_ERROR_BAD_BLOCK_SIZE;
+            if (UNLIKELY(cctx->owns_workspace && block_size != cctx->last_block_size))
+                return ZXC_ERROR_BAD_BLOCK_SIZE;
+            p->block_size = block_size;
+            break;
+        }
+        case ZXC_C_THREADS:
+            p->n_threads = (int)value;
+            break;
+        case ZXC_C_CHECKSUM:
+            p->checksum_enabled = (int)value;
+            break;
+        case ZXC_C_SEEKABLE:
+            p->seekable = (int)value;
+            break;
+        case ZXC_C_FAVOR_DECODE_SPEED:
+            p->favor_decode_speed = (int)value;
+            break;
+        default:
+            return ZXC_ERROR_BAD_PARAM;  // LCOV_EXCL_LINE: bounds already refused it
+    }
+    return ZXC_OK;
+}
+
+int zxc_cctx_get_param(const zxc_cctx* cctx, const zxc_cparam_t param, int64_t* value) {
+    if (UNLIKELY(!cctx || !value)) return ZXC_ERROR_NULL_INPUT;
+    const zxc_cparams_t* const p = &cctx->params;
+    switch (param) {
+        case ZXC_C_LEVEL:
+            *value = p->level;
+            break;
+        case ZXC_C_BLOCK_SIZE:
+            *value = (int64_t)p->block_size;
+            break;
+        case ZXC_C_THREADS:
+            *value = p->n_threads;
+            break;
+        case ZXC_C_CHECKSUM:
+            *value = p->checksum_enabled;
+            break;
+        case ZXC_C_SEEKABLE:
+            *value = p->seekable;
+            break;
+        case ZXC_C_FAVOR_DECODE_SPEED:
+            *value = p->favor_decode_speed;
+            break;
+        default:
+            return ZXC_ERROR_BAD_PARAM;
+    }
+    return ZXC_OK;
+}
+
+int zxc_cctx_set_dict(zxc_cctx* cctx, const void* dict, const size_t dict_size,
+                      const void* dict_huf) {
+    if (UNLIKELY(!cctx)) return ZXC_ERROR_NULL_INPUT;
+#ifdef ZXC_NO_DICT
+    // No dictionary support: clearing is a no-op.
+    if (UNLIKELY(dict && dict_size > 0)) return ZXC_ERROR_DICT_UNSUPPORTED;
+#endif
+    // No room for the dictionary prefix in a workspace carved without it.
+    if (UNLIKELY(cctx->owns_workspace && dict && dict_size > 0)) return ZXC_ERROR_DICT_UNSUPPORTED;
+    const int rc = zxc_dict_copy_set(&cctx->dict_copy, dict, dict_size, dict_huf);
+    if (UNLIKELY(rc != ZXC_OK)) return rc;
+    cctx->params.dict = cctx->dict_copy.data;
+    cctx->params.dict_size = cctx->dict_copy.size;
+    cctx->params.dict_huf = cctx->dict_copy.has_huf ? cctx->dict_copy.huf : NULL;
+    return ZXC_OK;
+}
+
+int zxc_cctx_set_progress(zxc_cctx* cctx, const zxc_progress_callback_t cb, void* user_data) {
+    if (UNLIKELY(!cctx)) return ZXC_ERROR_NULL_INPUT;
+    cctx->params.progress_cb = cb;
+    cctx->params.user_data = cb ? user_data : NULL;
+    return ZXC_OK;
+}
+
+int zxc_cctx_reset(zxc_cctx* cctx) {
+    if (UNLIKELY(!cctx)) return ZXC_ERROR_NULL_INPUT;
+    (void)zxc_dict_copy_set(&cctx->dict_copy, NULL, 0, NULL);
+    cctx->params = zxc_cparams_defaults();
+    // A static workspace keeps what it was carved for.
+    if (cctx->owns_workspace) {
+        cctx->params.level = cctx->init_level;
+        cctx->params.block_size = cctx->last_block_size;
+    }
+    return ZXC_OK;
 }
 
 /**
@@ -1203,6 +1351,7 @@ void zxc_free_cctx(zxc_cctx* cctx) {
     // which we do not own. Free is a no-op; the caller owns the workspace.
     if (cctx->owns_workspace) return;
     if (cctx->initialized) zxc_cctx_free(&cctx->inner);
+    ZXC_FREE(cctx->dict_copy.data);
     ZXC_FREE(cctx);
 }
 
@@ -1217,33 +1366,22 @@ void zxc_free_cctx(zxc_cctx* cctx) {
 static int64_t zxc_compress_cctx_resolved(zxc_cctx* cctx, const void* RESTRICT src,
                                           const size_t src_size, void* RESTRICT dst,
                                           const size_t dst_capacity, const zxc_cctx_opts_t o,
-                                          const zxc_compress_opts_t* opts) {
-    // Dictionary options are never sticky: a remembered pointer would dangle.
+                                          const zxc_cparams_t* opts) {
+    // The dictionary is the context's parameter; its bytes stay caller-owned.
     const uint8_t* dict = opts ? (const uint8_t*)opts->dict : NULL;
     const size_t dict_size = ZXC_OPTS_DICT_SIZE(opts);
     const uint8_t* dict_huf = ZXC_OPTS_DICT_HUF(opts);
 
-    if (UNLIKELY(dict_size > ZXC_DICT_SIZE_MAX)) return ZXC_ERROR_DICT_TOO_LARGE;
-    if (UNLIKELY(!zxc_validate_block_size(o.block_size))) return ZXC_ERROR_BAD_BLOCK_SIZE;
-
-    // Static cctx: no room for a dictionary prefix, and the workspace cannot
-    // grow, so reject a block_size change or a level raise into the
-    // optimal-parser tier it was carved without.
-    if (UNLIKELY(cctx->owns_workspace && dict_size > 0)) return ZXC_ERROR_DICT_UNSUPPORTED;
-    if (UNLIKELY(cctx->owns_workspace && o.block_size != cctx->last_block_size))
-        return ZXC_ERROR_BAD_BLOCK_SIZE;
-    if (UNLIKELY(cctx->owns_workspace && o.level >= ZXC_LEVEL_DENSITY && !cctx->inner.opt_scratch))
-        return ZXC_ERROR_BAD_LEVEL;
-
     // The encoder sees [dict | block], so the carved chunk covers both.
     const size_t eff_chunk =
         dict_size > 0 ? zxc_block_size_ceil(dict_size + o.block_size) : o.block_size;
-    const uint32_t did = (dict && dict_size > 0) ? zxc_dict_id(dict, dict_size, dict_huf) : 0;
+    const int has_dict = dict && dict_size > 0;
+    const uint32_t did = has_dict ? zxc_dict_compute_id(dict, dict_size, dict_huf) : 0;
 
     // Empty source: same writer as the one-shot, workspace left alone.
     if (UNLIKELY(src_size == 0))
-        return zxc_write_empty_frame((uint8_t*)dst, dst_capacity, o.block_size, o.checksum, did,
-                                     o.seekable);
+        return zxc_write_empty_frame((uint8_t*)dst, dst_capacity, o.block_size, o.checksum,
+                                     has_dict, did, o.seekable);
 
     // Re-init when the chunk changed, a level raise needs the optimal-parser
     // scratch, or a dictionary arrives on a context carved without its prefix.
@@ -1269,6 +1407,7 @@ static int64_t zxc_compress_cctx_resolved(zxc_cctx* cctx, const void* RESTRICT s
     }
 
     zxc_cctx_t* const ctx = &cctx->inner;
+    ctx->split_budget_pct = o.split_budget_pct;
     ctx->dict_size = dict_size;
     if (UNLIKELY(zxc_ctx_sync_dict_huf(ctx, cctx->huf_cache, &cctx->huf_cached, dict_huf) !=
                  ZXC_OK))
@@ -1276,15 +1415,17 @@ static int64_t zxc_compress_cctx_resolved(zxc_cctx* cctx, const void* RESTRICT s
 
     // [dict | block] input for the encoder, NULL without a dictionary.
     uint8_t* const dict_input = dict_size > 0 ? ctx->dict_buffer : NULL;
-    if (dict_input) ZXC_MEMCPY(dict_input, dict, dict_size);
+    const uint64_t dict_gen = zxc_dict_copy_gen(&cctx->dict_copy, dict, dict_size);
+    if (ctx->dict_snap) ctx->dict_snap->input_gen = dict_gen;
+    if (dict_input) zxc_dict_buffer_load(ctx, dict, dict_size, dict_gen);
 
     uint8_t* op = (uint8_t*)dst;
     const uint8_t* const op_start = op;
     const uint8_t* const op_end = op + dst_capacity;
     const uint8_t* const ip = (const uint8_t*)src;
 
-    const int h_val =
-        zxc_write_file_header(op, (size_t)(op_end - op), o.block_size, o.checksum, did, o.seekable);
+    const int h_val = zxc_write_file_header(op, (size_t)(op_end - op), o.block_size, o.checksum,
+                                            has_dict, did, o.seekable);
     if (UNLIKELY(h_val < 0)) return h_val;  // LCOV_EXCL_LINE
     op += h_val;
 
@@ -1339,19 +1480,16 @@ static int64_t zxc_compress_cctx_resolved(zxc_cctx* cctx, const void* RESTRICT s
 /**
  * @brief Compresses data using a reusable context.
  *
- * Public API; full contract in @c zxc_buffer.h. Resolves the options, runs the
- * frame walk and remembers the options on success only.
+ * Public API; full contract in @c zxc_buffer.h. Resolves the context's
+ * parameters and runs the frame walk.
  */
 int64_t zxc_compress_cctx(zxc_cctx* cctx, const void* RESTRICT src, const size_t src_size,
-                          void* RESTRICT dst, const size_t dst_capacity,
-                          const zxc_compress_opts_t* opts) {
+                          void* RESTRICT dst, const size_t dst_capacity) {
     if (UNLIKELY(!cctx || !dst || dst_capacity == 0 || (src_size > 0 && !src)))
         return ZXC_ERROR_NULL_INPUT;
 
-    const zxc_cctx_opts_t o = zxc_cctx_resolve(cctx, opts);
-    const int64_t n = zxc_compress_cctx_resolved(cctx, src, src_size, dst, dst_capacity, o, opts);
-    if (LIKELY(n > 0)) cctx->sticky = o;
-    return n;
+    const zxc_cctx_opts_t o = zxc_cparams_resolve(&cctx->params);
+    return zxc_compress_cctx_resolved(cctx, src, src_size, dst, dst_capacity, o, &cctx->params);
 }
 
 // --- Decompression -------------------------------------------------------
@@ -1363,20 +1501,107 @@ int64_t zxc_compress_cctx(zxc_cctx* cctx, const void* RESTRICT src, const size_t
  * and dict sizes so the inner buffers are re-carved only when they change.
  */
 struct zxc_dctx_s {
-    zxc_cctx_t inner;       /* reuses the same internal context type */
-    size_t last_block_size; /* block size from last header parse */
-    size_t last_dict_size;  /* dict_size the inner buffer was carved for (drives re-init) */
-    int initialized;        /* 1 if inner has live allocations */
-    int owns_workspace;     /* 0 = library-allocated (free in zxc_free_dctx),
-                               1 = caller-supplied static workspace (no-op free,
-                               block_size pinned at init) */
-    int huf_cached;         /* inner carries the table below */
+    zxc_cctx_t inner;          /* reuses the same internal context type */
+    size_t last_block_size;    /* block size from last header parse */
+    size_t last_dict_size;     /* dict_size the inner buffer was carved for (drives re-init) */
+    int initialized;           /* 1 if inner has live allocations */
+    int owns_workspace;        /* 0 = library-allocated (free in zxc_free_dctx),
+                                  1 = caller-supplied static workspace (no-op free,
+                                  block_size pinned at init) */
+    int huf_cached;            /* inner carries the table below */
+    zxc_dparams_t params;      /* in force; see zxc_dctx_set_param() */
+    zxc_dict_copy_t dict_copy; /* what params.dict / dict_huf point into */
     uint8_t huf_cache[ZXC_HUF_TABLE_SIZE]; /* last table attached */
 };
 
 zxc_dctx* zxc_create_dctx(void) {
     zxc_dctx* const dctx = (zxc_dctx*)ZXC_CALLOC(1, sizeof(zxc_dctx));
     return dctx;
+}
+
+const zxc_dparams_t* zxc_dctx_params(const zxc_dctx* dctx) { return &dctx->params; }
+
+int zxc_dparam_bounds(const zxc_dparam_t param, int64_t* min, int64_t* max) {
+    int64_t lo, hi;
+    switch (param) {
+        case ZXC_D_THREADS:
+            lo = 0;
+            hi = ZXC_MAX_THREADS;
+            break;
+        case ZXC_D_CHECKSUM:
+            lo = 0;
+            hi = 1;
+            break;
+        default:
+            return ZXC_ERROR_BAD_PARAM;
+    }
+    if (min) *min = lo;
+    if (max) *max = hi;
+    return ZXC_OK;
+}
+
+int zxc_dctx_set_param(zxc_dctx* dctx, const zxc_dparam_t param, const int64_t value) {
+    if (UNLIKELY(!dctx)) return ZXC_ERROR_NULL_INPUT;
+    int64_t lo, hi;
+    const int rc = zxc_dparam_bounds(param, &lo, &hi);
+    if (UNLIKELY(rc != ZXC_OK)) return rc;
+    if (value != 0 && (value < lo || value > hi)) return ZXC_ERROR_BAD_PARAM;
+    switch (param) {
+        case ZXC_D_THREADS:
+            dctx->params.n_threads = (int)value;
+            break;
+        case ZXC_D_CHECKSUM:
+            dctx->params.checksum_enabled = (int)value;
+            break;
+        default:
+            return ZXC_ERROR_BAD_PARAM;  // LCOV_EXCL_LINE: bounds already refused it
+    }
+    return ZXC_OK;
+}
+
+int zxc_dctx_get_param(const zxc_dctx* dctx, const zxc_dparam_t param, int64_t* value) {
+    if (UNLIKELY(!dctx || !value)) return ZXC_ERROR_NULL_INPUT;
+    switch (param) {
+        case ZXC_D_THREADS:
+            *value = dctx->params.n_threads;
+            break;
+        case ZXC_D_CHECKSUM:
+            *value = dctx->params.checksum_enabled;
+            break;
+        default:
+            return ZXC_ERROR_BAD_PARAM;
+    }
+    return ZXC_OK;
+}
+
+int zxc_dctx_set_dict(zxc_dctx* dctx, const void* dict, const size_t dict_size,
+                      const void* dict_huf) {
+    if (UNLIKELY(!dctx)) return ZXC_ERROR_NULL_INPUT;
+#ifdef ZXC_NO_DICT
+    // No dictionary support: clearing is a no-op.
+    if (UNLIKELY(dict && dict_size > 0)) return ZXC_ERROR_DICT_UNSUPPORTED;
+#endif
+    if (UNLIKELY(dctx->owns_workspace && dict && dict_size > 0)) return ZXC_ERROR_DICT_UNSUPPORTED;
+    const int rc = zxc_dict_copy_set(&dctx->dict_copy, dict, dict_size, dict_huf);
+    if (UNLIKELY(rc != ZXC_OK)) return rc;
+    dctx->params.dict = dctx->dict_copy.data;
+    dctx->params.dict_size = dctx->dict_copy.size;
+    dctx->params.dict_huf = dctx->dict_copy.has_huf ? dctx->dict_copy.huf : NULL;
+    return ZXC_OK;
+}
+
+int zxc_dctx_set_progress(zxc_dctx* dctx, const zxc_progress_callback_t cb, void* user_data) {
+    if (UNLIKELY(!dctx)) return ZXC_ERROR_NULL_INPUT;
+    dctx->params.progress_cb = cb;
+    dctx->params.user_data = cb ? user_data : NULL;
+    return ZXC_OK;
+}
+
+int zxc_dctx_reset(zxc_dctx* dctx) {
+    if (UNLIKELY(!dctx)) return ZXC_ERROR_NULL_INPUT;
+    (void)zxc_dict_copy_set(&dctx->dict_copy, NULL, 0, NULL);
+    ZXC_MEMSET(&dctx->params, 0, sizeof(dctx->params));
+    return ZXC_OK;
 }
 
 /**
@@ -1391,6 +1616,7 @@ void zxc_free_dctx(zxc_dctx* dctx) {
     // which we do not own. Free is a no-op; the caller owns the workspace.
     if (dctx->owns_workspace) return;
     if (dctx->initialized) zxc_cctx_free(&dctx->inner);
+    ZXC_FREE(dctx->dict_copy.data);
     ZXC_FREE(dctx);
 }
 
@@ -1403,7 +1629,7 @@ void zxc_free_dctx(zxc_dctx* dctx) {
  * buffers this context has carved untouched.
  */
 static int64_t zxc_dctx_probe(const zxc_dctx* dctx, const uint8_t* RESTRICT src,
-                              const size_t src_size, const zxc_decompress_opts_t* opts) {
+                              const size_t src_size, const zxc_dparams_t* opts) {
     const size_t dict_size = ZXC_OPTS_DICT_SIZE(opts);
     const zxc_scan_src_t scan = zxc_scan_src_mem(src, src_size);
     zxc_container_info_t info;
@@ -1423,10 +1649,9 @@ static int64_t zxc_dctx_probe(const zxc_dctx* dctx, const uint8_t* RESTRICT src,
  * block or dictionary size changes, the shared table only when it changes.
  */
 int64_t zxc_decompress_dctx(zxc_dctx* dctx, const void* RESTRICT src, const size_t src_size,
-                            void* RESTRICT dst, const size_t dst_capacity,
-                            const zxc_decompress_opts_t* opts) {
+                            void* RESTRICT dst, const size_t dst_capacity) {
+    const zxc_dparams_t* const opts = dctx ? &dctx->params : NULL;
     if (UNLIKELY(!dctx || !src || (!dst && dst_capacity != 0))) return ZXC_ERROR_NULL_INPUT;
-    if (UNLIKELY(ZXC_OPTS_DICT_SIZE(opts) > ZXC_DICT_SIZE_MAX)) return ZXC_ERROR_DICT_TOO_LARGE;
     if (UNLIKELY(src_size < ZXC_FRAME_MIN_SIZE))
         return zxc_short_input_verdict((const uint8_t*)src, src_size);
     if (UNLIKELY(!dst || dst_capacity == 0)) return zxc_dctx_probe(dctx, src, src_size, opts);
@@ -1443,10 +1668,11 @@ int64_t zxc_decompress_dctx(zxc_dctx* dctx, const void* RESTRICT src, const size
  * buffer, which does not alias @p buffer.
  */
 int64_t zxc_decompress_inplace_dctx(zxc_dctx* dctx, void* buffer, const size_t buffer_capacity,
-                                    const size_t comp_size, const zxc_decompress_opts_t* opts) {
+                                    const size_t comp_size) {
+    const zxc_dparams_t* const opts = dctx ? &dctx->params : NULL;
     if (UNLIKELY(!dctx)) return ZXC_ERROR_NULL_INPUT;
     const uint8_t* comp = NULL;
-    const int rc = zxc_inplace_prepare(buffer, buffer_capacity, comp_size, opts, &comp);
+    const int rc = zxc_inplace_prepare(buffer, buffer_capacity, comp_size, &comp);
     if (UNLIKELY(rc != ZXC_OK)) return rc;
     return zxc_dctx_decode_frame(dctx, comp, comp_size, (uint8_t*)buffer, buffer_capacity, opts, 1,
                                  NULL);
@@ -1495,11 +1721,11 @@ static int zxc_dctx_carve(zxc_dctx* dctx, const size_t chunk_size, const size_t 
  */
 static int64_t zxc_dctx_decode_frame(zxc_dctx* dctx, const uint8_t* src, const size_t src_size,
                                      uint8_t* dst, const size_t dst_capacity,
-                                     const zxc_decompress_opts_t* opts, const int inplace,
+                                     const zxc_dparams_t* opts, const int inplace,
                                      size_t* frame_end) {
     const int checksum_enabled = opts ? opts->checksum_enabled : 0;
     const uint8_t* dict = opts ? (const uint8_t*)opts->dict : NULL;
-    const size_t dict_size = ZXC_OPTS_DICT_SIZE(opts);
+    size_t dict_size = ZXC_OPTS_DICT_SIZE(opts);
     const uint8_t* dict_huf = ZXC_OPTS_DICT_HUF(opts);
 
     const uint8_t* ip = (const uint8_t*)src;
@@ -1510,10 +1736,11 @@ static int64_t zxc_dctx_decode_frame(zxc_dctx* dctx, const uint8_t* src, const s
     size_t runtime_chunk_size = 0;
     int file_has_checksums = 0;
     int file_has_seek = 0;
+    int header_has_dict = 0;
     uint32_t header_dict_id = 0;
 
     const int hrc = zxc_read_file_header(ip, src_size, &runtime_chunk_size, &file_has_checksums,
-                                         &header_dict_id, &file_has_seek);
+                                         &header_has_dict, &header_dict_id, &file_has_seek);
     if (UNLIKELY(hrc != ZXC_OK)) return hrc;
 
     // Static dctx: block_size is locked at workspace init; reject any
@@ -1521,14 +1748,23 @@ static int64_t zxc_dctx_decode_frame(zxc_dctx* dctx, const uint8_t* src, const s
     if (UNLIKELY(dctx->owns_workspace && runtime_chunk_size != dctx->last_block_size))
         return ZXC_ERROR_BAD_BLOCK_SIZE;
     // Static dctx: no room for a dictionary prefix.
-    if (UNLIKELY(dctx->owns_workspace && (header_dict_id != 0 || dict_size != 0)))
+    if (UNLIKELY(dctx->owns_workspace && (header_has_dict || dict_size != 0)))
         return ZXC_ERROR_DICT_UNSUPPORTED;
 
     // Dictionary binding: same contract as zxc_decompress().
-    if (header_dict_id != 0) {
+    if (header_has_dict) {
+#ifdef ZXC_NO_DICT
+        return ZXC_ERROR_DICT_UNSUPPORTED;
+#endif
         if (UNLIKELY(!dict || dict_size == 0)) return ZXC_ERROR_DICT_REQUIRED;
-        if (UNLIKELY(zxc_dict_id(dict, dict_size, dict_huf) != header_dict_id))
+        if (UNLIKELY(zxc_dict_compute_id(dict, dict_size, dict_huf) != header_dict_id))
             return ZXC_ERROR_DICT_MISMATCH;
+    } else {
+        // A frame without the flag decodes as if no dictionary were attached: no
+        // back-reference into the prefix, no shared literal table.
+        dict = NULL;
+        dict_size = 0;
+        dict_huf = NULL;
     }
 
     ip += ZXC_FILE_HEADER_SIZE;
@@ -1597,13 +1833,15 @@ static int64_t zxc_dctx_decode_frame(zxc_dctx* dctx, const uint8_t* src, const s
                                            file_has_checksums && checksum_enabled, dict_huf);
             if (UNLIKELY(crc != ZXC_OK)) return crc;
             dict_dec = ctx->dict_buffer;
-            if (dict_dec) ZXC_MEMCPY(dict_dec, dict, dict_size);
+            if (dict_dec)
+                zxc_dict_buffer_load(ctx, dict, dict_size,
+                                     zxc_dict_copy_gen(&dctx->dict_copy, dict, dict_size));
             ctx_ready = 1;
         }
 
         // The block's room: the rest of dst, in place cut at the unread input. The
-        // fast decoder never writes past its capacity; a block that does not fit
-        // decodes aside and copies only its real output.
+        // fast decoder needs a whole block plus its margin there; short of that, the
+        // strict decoder writes straight to dst, which spares the copy.
         const size_t rem_cap = (size_t)(op_end - op);
         size_t room = rem_cap;
         if (inplace) {
@@ -1620,9 +1858,17 @@ static int64_t zxc_dctx_decode_frame(zxc_dctx* dctx, const uint8_t* src, const s
         } else if (LIKELY(room >= work_sz)) {
             res = zxc_decompress_chunk_wrapper(ctx, ip, rem_src, op, work_sz, block_index);
         } else {
-            res = zxc_decompress_chunk_wrapper(ctx, ip, rem_src, ctx->work_buf, ctx->work_buf_cap,
-                                               block_index);
-            bounce = ctx->work_buf;
+            res = ZXC_ERROR_OVERFLOW;
+            if (!inplace && room)
+                res = zxc_decompress_chunk_wrapper_safe_public(ctx, ip, rem_src, op, room,
+                                                               block_index);
+            // Any failure is settled aside: it keeps the bounce path's verdict, and
+            // this is the path that tells a short dst from a corrupt block.
+            if (UNLIKELY(res < 0)) {
+                res = zxc_decompress_chunk_wrapper(ctx, ip, rem_src, ctx->work_buf,
+                                                   ctx->work_buf_cap, block_index);
+                bounce = ctx->work_buf;
+            }
         }
         if (bounce && LIKELY(res > 0)) {
             // A no-destination probe lands here too. In place, output past the
@@ -1648,7 +1894,7 @@ static int64_t zxc_dctx_decode_frame(zxc_dctx* dctx, const uint8_t* src, const s
 /** @brief The container walk behind zxc_decompress() and zxc_decompress_dctx(). */
 static int64_t zxc_dctx_decode_container(zxc_dctx* dctx, const uint8_t* src, const size_t src_size,
                                          uint8_t* dst, const size_t dst_capacity,
-                                         const zxc_decompress_opts_t* opts) {
+                                         const zxc_dparams_t* opts) {
     const zxc_scan_src_t scan = zxc_scan_src_mem(src, src_size);
     uint64_t at = 0;
     size_t out = 0;
@@ -1668,8 +1914,7 @@ static int64_t zxc_dctx_decode_container(zxc_dctx* dctx, const uint8_t* src, con
 
 // One-shot decode: the same walk, on a context that lives for the call.
 static int64_t zxc_decompress_oneshot(const uint8_t* src, const size_t src_size, uint8_t* dst,
-                                      const size_t dst_capacity,
-                                      const zxc_decompress_opts_t* opts) {
+                                      const size_t dst_capacity, const zxc_dparams_t* opts) {
     zxc_dctx dctx;
     ZXC_MEMSET(&dctx, 0, sizeof(dctx));
     const int64_t res = zxc_dctx_decode_container(&dctx, src, src_size, dst, dst_capacity, opts);
@@ -1682,38 +1927,32 @@ static int64_t zxc_decompress_oneshot(const uint8_t* src, const size_t src_size,
 // =========================================================================
 
 /**
- * @brief Block compression with resolved options @p o; @p opts supplies the
- *        dictionary only.
+ * @brief Readies @p cctx to encode one block of @p src_size bytes under the
+ *        resolved options @p o; @p opts supplies the dictionary only.
  *
- * Produces one format-conformant block with no header / EOF / footer. With a
- * dictionary in @p opts, [dict | block] is assembled in the cctx-owned bounce
- * buffer before encoding. Inner buffers are re-initialised when the effective
- * block size changes, or when a per-call level raise into the optimal-parser
- * tier requires the opt_scratch region; static contexts reject both cases
- * instead (the workspace cannot grow).
+ * Inner buffers are re-initialised when the effective block size grows or a
+ * level raise needs the opt_scratch region; a static context, which cannot
+ * grow, refuses a source above its pinned block. With a dictionary in @p opts,
+ * [dict | block] is assembled in the cctx-owned bounce buffer.
+ *
+ * @param[out] chunk    What to encode: @p src, or the [dict | block] buffer.
+ * @param[out] chunk_sz Its size, the dictionary prefix included.
+ * @return ZXC_OK, or a negative @ref zxc_error_t.
  */
-static int64_t zxc_compress_block_resolved(zxc_cctx* cctx, const void* RESTRICT src,
-                                           const size_t src_size, void* RESTRICT dst,
-                                           const size_t dst_capacity, const zxc_cctx_opts_t o,
-                                           const zxc_compress_opts_t* opts,
-                                           const uint64_t block_index) {
+static int zxc_cctx_prepare_block(zxc_cctx* cctx, const void* RESTRICT src, const size_t src_size,
+                                  const zxc_cctx_opts_t o, const zxc_cparams_t* opts,
+                                  const uint8_t** chunk, size_t* chunk_sz) {
     // When a dictionary is active, offset_bits must accommodate dict + block.
     const uint8_t* b_dict = opts ? (const uint8_t*)opts->dict : NULL;
     const size_t b_dict_size = ZXC_OPTS_DICT_SIZE(opts);
-    if (UNLIKELY(b_dict_size > ZXC_DICT_SIZE_MAX)) return ZXC_ERROR_DICT_TOO_LARGE;
     const size_t effective_block_size =
         b_dict_size > 0 ? zxc_block_size_ceil(b_dict_size + o.block_size) : o.block_size;
 
-    // Static cctx: the workspace cannot grow, so reject anything forcing a
-    // re-partition - another block size, or a level raise into the
-    // optimal-parser tier it carries no opt_scratch for. Re-initing on the heap
-    // would break the no-allocation contract and leak: zxc_free_cctx is a no-op
-    // for static contexts.
-    if (UNLIKELY(cctx->owns_workspace && b_dict_size > 0)) return ZXC_ERROR_DICT_UNSUPPORTED;
+    // Static cctx: the setters already refuse a dictionary, another block size
+    // and a level raise, but a source larger than the pinned block would still
+    // force a re-carve the workspace cannot hold.
     if (UNLIKELY(cctx->owns_workspace && effective_block_size != cctx->last_block_size))
-        return ZXC_ERROR_BAD_BLOCK_SIZE;  // LCOV_EXCL_LINE
-    if (UNLIKELY(cctx->owns_workspace && o.level >= ZXC_LEVEL_DENSITY && !cctx->inner.opt_scratch))
-        return ZXC_ERROR_BAD_LEVEL;
+        return ZXC_ERROR_BAD_BLOCK_SIZE;
 
     // Re-init when [dict | block] outgrows the workspace (a larger one encodes
     // the same, so a smaller block keeps it), a level raise needs the
@@ -1740,25 +1979,25 @@ static int64_t zxc_compress_block_resolved(zxc_cctx* cctx, const void* RESTRICT 
         cctx->inner.checksum_enabled = o.checksum;
     }
 
+    cctx->inner.split_budget_pct = o.split_budget_pct;
     cctx->inner.dict_size = b_dict_size;
     if (UNLIKELY(zxc_ctx_sync_dict_huf(&cctx->inner, cctx->huf_cache, &cctx->huf_cached,
                                        ZXC_OPTS_DICT_HUF(opts)) != ZXC_OK))
         return ZXC_ERROR_CORRUPT_DATA;  // LCOV_EXCL_LINE
 
-    int res;
     if (b_dict && b_dict_size > 0) {
         // [dict | block] assembled in the cctx-owned dict_buffer
         uint8_t* const combined = cctx->inner.dict_buffer;
-        ZXC_MEMCPY(combined, b_dict, b_dict_size);
+        const uint64_t dict_gen = zxc_dict_copy_gen(&cctx->dict_copy, b_dict, b_dict_size);
+        if (cctx->inner.dict_snap) cctx->inner.dict_snap->input_gen = dict_gen;
+        zxc_dict_buffer_load(&cctx->inner, b_dict, b_dict_size, dict_gen);
         ZXC_MEMCPY(combined + b_dict_size, src, src_size);
-        res = zxc_compress_chunk_wrapper(&cctx->inner, combined, b_dict_size + src_size,
-                                         (uint8_t*)dst, dst_capacity, block_index);
+        *chunk = combined;
     } else {
-        res = zxc_compress_chunk_wrapper(&cctx->inner, (const uint8_t*)src, src_size, (uint8_t*)dst,
-                                         dst_capacity, block_index);
+        *chunk = (const uint8_t*)src;
     }
-    if (UNLIKELY(res < 0)) return res;
-    return (int64_t)res;
+    *chunk_sz = b_dict_size + src_size;
+    return ZXC_OK;
 }
 
 /**
@@ -1766,35 +2005,122 @@ static int64_t zxc_compress_block_resolved(zxc_cctx* cctx, const void* RESTRICT 
  *
  * Public API; full contract in @c zxc_buffer.h. @p src_size must not exceed
  * @c ZXC_BLOCK_SIZE_MAX (use the frame or streaming APIs for larger inputs).
- * Resolves the options, grows block_size to hold the source, encodes and
- * remembers the options on success only.
+ * Resolves the parameters (the context's, unless @p opts overrides them, as
+ * the push stream does), grows block_size to hold the source and encodes.
  */
 int64_t zxc_compress_block(zxc_cctx* cctx, const void* RESTRICT src, const size_t src_size,
-                           void* RESTRICT dst, const size_t dst_capacity,
-                           const zxc_compress_opts_t* opts) {
-    return zxc_compress_block_at(cctx, src, src_size, dst, dst_capacity, opts, 0);
+                           void* RESTRICT dst, const size_t dst_capacity) {
+    return zxc_compress_block_at(cctx, src, src_size, dst, dst_capacity, NULL, 0);
 }
 
 int64_t zxc_compress_block_at(zxc_cctx* cctx, const void* RESTRICT src, const size_t src_size,
                               void* RESTRICT dst, const size_t dst_capacity,
-                              const zxc_compress_opts_t* opts, const uint64_t block_index) {
+                              const zxc_cparams_t* opts, const uint64_t block_index) {
     if (UNLIKELY(!cctx || !src || !dst || src_size == 0 || dst_capacity == 0))
         return ZXC_ERROR_NULL_INPUT;
     if (UNLIKELY(src_size > ZXC_BLOCK_SIZE_MAX)) return ZXC_ERROR_BAD_BLOCK_SIZE;
 
-    zxc_cctx_opts_t o = zxc_cctx_resolve(cctx, opts);
-    // No seek table in a block: seekable stays as the frame API set it.
-    o.seekable = cctx->sticky.seekable;
-    if (UNLIKELY(!zxc_validate_block_size(o.block_size))) return ZXC_ERROR_BAD_BLOCK_SIZE;
+    const zxc_cparams_t* const cp = opts ? opts : &cctx->params;
+    zxc_cctx_opts_t carve = zxc_cparams_resolve(cp);
     // Carve for the source if block_size is smaller; remember block_size as asked.
-    zxc_cctx_opts_t carve = o;
     const size_t min_bs = zxc_block_size_ceil(src_size);
     if (carve.block_size < min_bs) carve.block_size = min_bs;
 
-    const int64_t n = zxc_compress_block_resolved(cctx, src, src_size, dst, dst_capacity, carve,
-                                                  opts, block_index);
-    if (LIKELY(n > 0)) cctx->sticky = o;
-    return n;
+    const uint8_t* chunk;
+    size_t chunk_sz;
+    const int rc = zxc_cctx_prepare_block(cctx, src, src_size, carve, cp, &chunk, &chunk_sz);
+    if (UNLIKELY(rc != ZXC_OK)) return rc;
+    const int res = zxc_compress_chunk_wrapper(&cctx->inner, chunk, chunk_sz, (uint8_t*)dst,
+                                               dst_capacity, block_index);
+    if (UNLIKELY(res < 0)) return res;
+    return (int64_t)res;
+}
+
+/** @brief First input window, in output sizes (levels 3-7). */
+#define ZXC_DESTSIZE_FIRST_WINDOW 3
+/** @brief First input window, in output sizes (levels 1-2). */
+#define ZXC_DESTSIZE_FIRST_WINDOW_FAST 2
+/** @brief Level-6 window, in percent of what a level-5 pass holds (tuned on silesia). */
+#define ZXC_DESTSIZE_DENSITY_PCT 145
+/** @brief Level-7 window, in percent of what a level-5 pass holds. */
+#define ZXC_DESTSIZE_ULTRA_PCT 165
+
+/** @brief One fixed-output pass over the first @p win bytes of @p src. */
+static int64_t zxc_destsize_window(zxc_cctx* cctx, const void* RESTRICT src, const size_t win,
+                                   void* RESTRICT dst, const size_t dst_capacity,
+                                   const zxc_cctx_opts_t o, size_t* RESTRICT consumed) {
+    zxc_cctx_opts_t carve = o;
+    const size_t min_bs = zxc_block_size_ceil(win);
+    if (carve.block_size < min_bs) carve.block_size = min_bs;
+    const uint8_t* chunk;
+    size_t chunk_sz;
+    const int rc = zxc_cctx_prepare_block(cctx, src, win, carve, &cctx->params, &chunk, &chunk_sz);
+    if (UNLIKELY(rc != ZXC_OK)) return rc;
+    const int res = zxc_compress_chunk_destsize(&cctx->inner, chunk, chunk_sz, (uint8_t*)dst,
+                                                dst_capacity, 0, consumed);
+    if (UNLIKELY(res < 0)) return res;
+    return (int64_t)res;
+}
+
+/**
+ * @brief Compresses as much of @p src as fits in @p dst_capacity bytes into a
+ *        single block.
+ *
+ * Public API; full contract in @c zxc_buffer.h. The window sizes depend on
+ * the arguments only, never on earlier calls, so the output is reproducible.
+ */
+int64_t zxc_compress_block_destsize(zxc_cctx* cctx, const void* RESTRICT src,
+                                    size_t* RESTRICT src_size, void* RESTRICT dst,
+                                    const size_t dst_capacity) {
+    if (UNLIKELY(!cctx || !src || !src_size || *src_size == 0 || !dst || dst_capacity == 0))
+        return ZXC_ERROR_NULL_INPUT;
+    size_t avail = (*src_size < ZXC_BLOCK_SIZE_MAX) ? *src_size : ZXC_BLOCK_SIZE_MAX;
+    // A static context holds no dictionary and no block above its pinned one.
+    if (cctx->owns_workspace && avail > cctx->last_block_size) avail = cctx->last_block_size;
+
+    const zxc_cctx_opts_t o = zxc_cparams_resolve(&cctx->params);
+    const size_t first =
+        (o.level <= 2) ? ZXC_DESTSIZE_FIRST_WINDOW_FAST : ZXC_DESTSIZE_FIRST_WINDOW;
+    size_t win = avail;
+    if (dst_capacity < avail / first) win = dst_capacity * first;
+
+    size_t fit_all = 0;  // longest window held whole so far
+    size_t consumed = 0;
+    int64_t res;
+    // Levels 6-7 price literals over the whole window, so a window far past the
+    // cut degrades it: a cheap level-5 pass estimates where the cut falls.
+    if (o.level >= ZXC_LEVEL_DENSITY && win < avail) {
+        zxc_cctx_opts_t po = o;
+        po.level = ZXC_LEVEL_COMPACT;
+        res = zxc_destsize_window(cctx, src, win, dst, dst_capacity, po, &consumed);
+        if (UNLIKELY(res <= 0)) return res;
+        size_t est = consumed;
+        if (consumed == win) est = (size_t)((uint64_t)win * dst_capacity / (uint64_t)res);
+        const uint64_t want =
+            (uint64_t)est *
+            (o.level >= ZXC_LEVEL_ULTRA ? ZXC_DESTSIZE_ULTRA_PCT : ZXC_DESTSIZE_DENSITY_PCT) / 100;
+        win = (want < avail) ? (size_t)want : avail;
+    }
+    for (;;) {
+        res = zxc_destsize_window(cctx, src, win, dst, dst_capacity, o, &consumed);
+        if (UNLIKELY(res <= 0)) return res;
+        if (consumed < win || win == avail) break;
+        // All of it fitted: grow. Here dst_capacity < avail <= 2 MiB.
+        fit_all = win;
+        const size_t need = (size_t)((uint64_t)win * dst_capacity / (uint64_t)res);
+        size_t grow = need + need / 4;
+        if (grow < win * 2) grow = win * 2;
+        win = (grow < avail) ? grow : avail;
+    }
+    if (consumed < fit_all) {
+        // A larger window can parse into a shorter cut: keep the smaller one.
+        // LCOV_EXCL_START
+        res = zxc_destsize_window(cctx, src, fit_all, dst, dst_capacity, o, &consumed);
+        if (UNLIKELY(res <= 0)) return res;
+        // LCOV_EXCL_STOP
+    }
+    *src_size = consumed;
+    return res;
 }
 
 /**
@@ -1824,10 +2150,8 @@ static int64_t zxc_decode_bounce(zxc_cctx_t* RESTRICT ctx, const uint8_t* RESTRI
  */
 static int64_t zxc_static_decompress_block(zxc_dctx* RESTRICT dctx, const uint8_t* RESTRICT src,
                                            const size_t src_size, uint8_t* RESTRICT dst,
-                                           const size_t dst_capacity, const size_t dict_size,
-                                           const int checksum_enabled, const int strict) {
-    if (UNLIKELY(dict_size > ZXC_DICT_SIZE_MAX)) return ZXC_ERROR_DICT_TOO_LARGE;
-    if (UNLIKELY(dict_size > 0)) return ZXC_ERROR_DICT_UNSUPPORTED;
+                                           const size_t dst_capacity, const int checksum_enabled,
+                                           const int strict) {
     const size_t carved = dctx->last_block_size;
     const size_t work_sz = carved + ZXC_DECOMPRESS_TAIL_PAD;
     zxc_cctx_t* const ctx = &dctx->inner;
@@ -1885,8 +2209,8 @@ static int zxc_dctx_prepare(zxc_dctx* RESTRICT dctx, const size_t block_size,
  * @c work_buf if a tight tail aborted it, leaving @p dst partly written.
  */
 int64_t zxc_decompress_block(zxc_dctx* dctx, const void* RESTRICT src, const size_t src_size,
-                             void* RESTRICT dst, const size_t dst_capacity,
-                             const zxc_decompress_opts_t* opts) {
+                             void* RESTRICT dst, const size_t dst_capacity) {
+    const zxc_dparams_t* const opts = dctx ? &dctx->params : NULL;
     if (UNLIKELY(!dctx || !src || !dst || src_size < ZXC_BLOCK_HEADER_SIZE || dst_capacity == 0))
         return ZXC_ERROR_NULL_INPUT;
 
@@ -1900,13 +2224,14 @@ int64_t zxc_decompress_block(zxc_dctx* dctx, const void* RESTRICT src, const siz
 
     const uint8_t* dict = opts ? (const uint8_t*)opts->dict : NULL;
     const size_t dict_size = ZXC_OPTS_DICT_SIZE(opts);
-    if (UNLIKELY(dict_size > ZXC_DICT_SIZE_MAX)) return ZXC_ERROR_DICT_TOO_LARGE;
     if (UNLIKELY(dctx->owns_workspace))
         return zxc_static_decompress_block(dctx, (const uint8_t*)src, src_size, (uint8_t*)dst,
-                                           dst_capacity, dict_size, checksum_enabled, 0);
+                                           dst_capacity, checksum_enabled, 0);
 
-    // Carved for dst_capacity: the context holds any block dst can hold.
-    const size_t block_size = zxc_block_size_ceil(dst_capacity);
+    // Carved for the block dst can hold. The tail pad must not round the carve
+    // up to 4 MiB: its buffers would then outgrow ZXC_VARINT_INVALID.
+    const size_t block_size =
+        zxc_block_size_ceil(dst_capacity < ZXC_BLOCK_SIZE_MAX ? dst_capacity : ZXC_BLOCK_SIZE_MAX);
     const int rc = zxc_dctx_prepare(dctx, block_size, dict_size, checksum_enabled);
     if (UNLIKELY(rc != ZXC_OK)) return rc;  // LCOV_EXCL_LINE
 
@@ -1923,7 +2248,8 @@ int64_t zxc_decompress_block(zxc_dctx* dctx, const void* RESTRICT src, const siz
     if (dict && dict_size > 0) {
         // [dict | decode] assembled in the cctx-owned dict_buffer
         uint8_t* const dec_buf = ctx->dict_buffer;
-        ZXC_MEMCPY(dec_buf, dict, dict_size);
+        zxc_dict_buffer_load(ctx, dict, dict_size,
+                             zxc_dict_copy_gen(&dctx->dict_copy, dict, dict_size));
         res = zxc_decompress_chunk_wrapper(ctx, (const uint8_t*)src, src_size, dec_buf + dict_size,
                                            work_sz, 0);
         if (LIKELY(res > 0)) {
@@ -1953,8 +2279,8 @@ int64_t zxc_decompress_block(zxc_dctx* dctx, const void* RESTRICT src, const siz
  * Public API; full contract in @c zxc_buffer.h.
  */
 int64_t zxc_decompress_block_safe(zxc_dctx* dctx, const void* RESTRICT src, const size_t src_size,
-                                  void* RESTRICT dst, const size_t dst_capacity,
-                                  const zxc_decompress_opts_t* opts) {
+                                  void* RESTRICT dst, const size_t dst_capacity) {
+    const zxc_dparams_t* const opts = dctx ? &dctx->params : NULL;
     if (UNLIKELY(!dctx || !src || !dst || src_size < ZXC_BLOCK_HEADER_SIZE || dst_capacity == 0))
         return ZXC_ERROR_NULL_INPUT;
 
@@ -1962,18 +2288,17 @@ int64_t zxc_decompress_block_safe(zxc_dctx* dctx, const void* RESTRICT src, cons
     if (UNLIKELY(dst_capacity > ZXC_BLOCK_SIZE_MAX)) return ZXC_ERROR_BAD_BLOCK_SIZE;
     if (UNLIKELY(dctx->owns_workspace))
         return zxc_static_decompress_block(dctx, (const uint8_t*)src, src_size, (uint8_t*)dst,
-                                           dst_capacity, ZXC_OPTS_DICT_SIZE(opts),
-                                           opts ? opts->checksum_enabled : 0, 1);
+                                           dst_capacity, opts ? opts->checksum_enabled : 0, 1);
 
     // A dict needs the [dict|payload] bounce; route to the bounce-capable path.
     if (opts && opts->dict && opts->dict_size > 0) {
-        return zxc_decompress_block(dctx, src, src_size, dst, dst_capacity, opts);
+        return zxc_decompress_block(dctx, src, src_size, dst, dst_capacity);
     }
 
     const uint8_t type = ((const uint8_t*)src)[0];
     // RAW never wild-writes past dst_capacity: route to the existing fast API.
     if (type == ZXC_BLOCK_RAW) {
-        return zxc_decompress_block(dctx, src, src_size, dst, dst_capacity, opts);
+        return zxc_decompress_block(dctx, src, src_size, dst, dst_capacity);
     }
 
     // SPL/PAK: use the strict-tail decoder (no bounce buffer required).
@@ -2018,15 +2343,12 @@ size_t zxc_static_cctx_workspace_size(const size_t block_size, const int level) 
 }
 
 zxc_cctx* zxc_init_static_cctx(void* RESTRICT workspace, const size_t workspace_size,
-                               const zxc_compress_opts_t* RESTRICT opts) {
-    if (UNLIKELY(!workspace || !opts)) return NULL;
+                               const size_t block_size, const int level) {
+    if (UNLIKELY(!workspace)) return NULL;
+    if (UNLIKELY(level < ZXC_LEVEL_FASTEST || level > ZXC_LEVEL_ULTRA)) return NULL;
+    if (UNLIKELY(!zxc_validate_block_size(block_size))) return NULL;
 
-    // Not clamped: the workspace is sized for the level as given.
-    if (UNLIKELY(opts->level > ZXC_LEVEL_ULTRA)) return NULL;
-    const zxc_cctx_opts_t o = zxc_cctx_base(opts);
-    if (UNLIKELY(!zxc_validate_block_size(o.block_size))) return NULL;
-
-    const size_t inner_sz = zxc_cctx_compute_workspace_size(o.block_size, 1, o.level, 0);
+    const size_t inner_sz = zxc_cctx_compute_workspace_size(block_size, 1, level, 0);
     if (UNLIKELY(inner_sz == 0)) return NULL;
     if (UNLIKELY(workspace_size < ZXC_STATIC_CCTX_HDR_SIZE + inner_sz)) return NULL;
 
@@ -2034,16 +2356,17 @@ zxc_cctx* zxc_init_static_cctx(void* RESTRICT workspace, const size_t workspace_
     ZXC_MEMSET(cctx, 0, sizeof(*cctx));
 
     uint8_t* const inner_ws = (uint8_t*)workspace + ZXC_STATIC_CCTX_HDR_SIZE;
-    if (UNLIKELY(zxc_cctx_init_in_workspace(&cctx->inner, inner_ws, inner_sz, o.block_size, 1,
-                                            o.level, o.checksum, 0, 0) != ZXC_OK))
+    if (UNLIKELY(zxc_cctx_init_in_workspace(&cctx->inner, inner_ws, inner_sz, block_size, 1, level,
+                                            0, 0, 0) != ZXC_OK))
         return NULL;
 
     cctx->owns_workspace = 1;
     cctx->initialized = 1;
-    cctx->last_block_size = o.block_size;
-    cctx->base_level = o.level;
-    cctx->base_block_size = o.block_size;
-    cctx->sticky = o;
+    cctx->last_block_size = block_size;
+    cctx->init_level = level;
+    cctx->params = zxc_cparams_defaults();
+    cctx->params.level = level;
+    cctx->params.block_size = block_size;
     return cctx;
 }
 
@@ -2084,4 +2407,65 @@ zxc_dctx* zxc_init_static_dctx(void* RESTRICT workspace, const size_t workspace_
     dctx->initialized = 1;
     dctx->last_block_size = block_size;
     return dctx;
+}
+
+// --- One-shot public forms ------------------------------------------------
+
+/**
+ * @brief Compresses at @p level with every other parameter at its default.
+ *
+ * Public API; full contract in @c zxc_buffer.h. The frame walk of
+ * zxc_compress_cctx() on a context that lives for the call: 0 selects
+ * @ref ZXC_LEVEL_DEFAULT, any other level outside 1..7 is refused as the
+ * setter would refuse it.
+ */
+int64_t zxc_compress(const void* RESTRICT src, const size_t src_size, void* RESTRICT dst,
+                     const size_t dst_capacity, const int level) {
+    if (UNLIKELY(!dst || dst_capacity == 0 || (src_size > 0 && !src))) return ZXC_ERROR_NULL_INPUT;
+    if (UNLIKELY(level != 0 && (level < ZXC_LEVEL_FASTEST || level > ZXC_LEVEL_ULTRA)))
+        return ZXC_ERROR_BAD_LEVEL;
+    zxc_cctx cctx;
+    ZXC_MEMSET(&cctx, 0, sizeof(cctx));
+    cctx.params = zxc_cparams_defaults();
+    if (level != 0) cctx.params.level = level;
+    const int64_t res = zxc_compress_cctx_resolved(&cctx, src, src_size, dst, dst_capacity,
+                                                   zxc_cparams_resolve(&cctx.params), &cctx.params);
+    if (cctx.initialized) zxc_cctx_free(&cctx.inner);
+    return res;
+}
+
+/**
+ * @brief Decompresses with no checksum verification and no dictionary.
+ *
+ * Public API; full contract in @c zxc_buffer.h. The checks of
+ * zxc_decompress_dctx() with no parameters, then the same container walk on a
+ * context that lives for the call.
+ */
+int64_t zxc_decompress(const void* RESTRICT src, const size_t src_size, void* RESTRICT dst,
+                       const size_t dst_capacity) {
+    if (UNLIKELY(!src || (!dst && dst_capacity != 0))) return ZXC_ERROR_NULL_INPUT;
+    if (UNLIKELY(src_size < ZXC_FRAME_MIN_SIZE))
+        return zxc_short_input_verdict((const uint8_t*)src, src_size);
+    if (UNLIKELY(!dst || dst_capacity == 0))
+        return zxc_probe_without_dst((const uint8_t*)src, src_size, NULL, NULL);
+    return zxc_decompress_oneshot((const uint8_t*)src, src_size, (uint8_t*)dst, dst_capacity, NULL);
+}
+
+/**
+ * @brief In-place decode with no checksum verification and no dictionary.
+ *
+ * Public API; full contract in @c zxc_buffer.h. The walk of
+ * zxc_decompress_inplace_dctx() with no parameters, on a context that lives
+ * for the call once the buffer checks have passed.
+ */
+int64_t zxc_decompress_inplace(void* buffer, const size_t buffer_capacity, const size_t comp_size) {
+    const uint8_t* comp = NULL;
+    const int rc = zxc_inplace_prepare(buffer, buffer_capacity, comp_size, &comp);
+    if (UNLIKELY(rc != ZXC_OK)) return rc;
+    zxc_dctx dctx;
+    ZXC_MEMSET(&dctx, 0, sizeof(dctx));
+    const int64_t res = zxc_dctx_decode_frame(&dctx, comp, comp_size, (uint8_t*)buffer,
+                                              buffer_capacity, NULL, 1, NULL);
+    if (dctx.initialized) zxc_cctx_free(&dctx.inner);
+    return res;
 }

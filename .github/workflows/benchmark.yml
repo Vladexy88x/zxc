@@ -3,12 +3,12 @@ name: Benchmark
 on:
   workflow_dispatch:
   push:
-    branches: [ main ]
+    branches: [ main, 'release/**' ]
     paths:
       - 'src/**'
       - 'include/**'
   pull_request:
-    branches: [ main, candidate ]
+    branches: [ main, 'release/**' ]
     paths:
       - 'src/**'
       - 'include/**'
@@ -23,15 +23,12 @@ concurrency:
 jobs:
   lzbench-benchmark:
     name: Run Benchmark
-    if: github.event.pull_request.draft == false
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
-        # PRs: standard arm64 runner (Apple M1); push/dispatch: xlarge (Apple M2)
-        os:
-          - ubuntu-latest
-          - ${{ github.event_name == 'pull_request' && 'macos-26' || 'macos-26-xlarge' }}
+        # PRs: standard arm64 runner (Apple M1); push/dispatch: xlarge (Apple M2) and riscv64
+        os: ${{ fromJSON(github.event_name == 'pull_request' && '["ubuntu-latest", "macos-26"]' || '["ubuntu-latest", "macos-26-xlarge", "ubuntu-24.04-riscv"]') }}
 
     env:
         LZBENCH_DIR: lzbench
@@ -43,7 +40,8 @@ jobs:
 
       - name: Clone LZbench
         run: |
-          git clone --depth 1 https://github.com/inikep/lzbench "${LZBENCH_DIR}"
+          # git clone --depth 1 https://github.com/inikep/lzbench "${LZBENCH_DIR}"
+          git clone -b zxc-avx512vl --depth 1 https://github.com/hellobertrand/lzbench "${LZBENCH_DIR}"
 
       - name: Copy Lib ZXC
         run: |
@@ -56,27 +54,15 @@ jobs:
       - name: Build Lzbench
         working-directory: ${{ env.LZBENCH_DIR }}
         run: |
-          SKIP_CODECS="DONT_BUILD_BRIEFLZ=1 DONT_BUILD_BROTLI=1 DONT_BUILD_BSC=1"
-          SKIP_CODECS+=" DONT_BUILD_BZIP2=1 DONT_BUILD_BZIP3=1 DONT_BUILD_CSC=1"
-          SKIP_CODECS+=" DONT_BUILD_CRUSH=1 DONT_BUILD_DENSITY=1 DONT_BUILD_FASTLZ=1"
-          SKIP_CODECS+=" DONT_BUILD_FASTLZMA2=1 DONT_BUILD_GIPFELI=1 DONT_BUILD_GLZA=1"
-          SKIP_CODECS+=" DONT_BUILD_KANZI=1 DONT_BUILD_LIBDEFLATE=1 DONT_BUILD_LIZARD=1"
-          SKIP_CODECS+=" DONT_BUILD_LZF=1 DONT_BUILD_LZFSE=1 DONT_BUILD_LZG=1"
-          SKIP_CODECS+=" DONT_BUILD_LZHAM=1 DONT_BUILD_LZJB=1 DONT_BUILD_LZLIB=1"
-          SKIP_CODECS+=" DONT_BUILD_LZMA=1 DONT_BUILD_LZMAT=1 DONT_BUILD_LZO=1"
-          SKIP_CODECS+=" DONT_BUILD_LZRW=1 DONT_BUILD_LZSSE=1 DONT_BUILD_PPMD=1"
-          SKIP_CODECS+=" DONT_BUILD_QUICKLZ=1 DONT_BUILD_SLZ=1 DONT_BUILD_TAMP=1"
-          SKIP_CODECS+=" DONT_BUILD_TORNADO=1 DONT_BUILD_UCL=1 DONT_BUILD_WFLZ=1"
-          SKIP_CODECS+=" DONT_BUILD_XZ=1 DONT_BUILD_YALZ77=1 DONT_BUILD_YAPPY=1"
-          SKIP_CODECS+=" DONT_BUILD_ZLIB_NG=1 DONT_BUILD_ZLING=1 DONT_BUILD_ZPAQ=1"
-          SKIP_CODECS+=" DONT_BUILD_MEMLZ=1 DONT_BUILD_ACEAPEX=1 DONT_BUILD_OPENZL=1"
+          BUILD_ONLY="ZXC LZ4 LZAV SNAPPY ZSTD ZLIB"
 
           # GCC 14 on Linux: the compiler of the published benchmarks
           if [ "$RUNNER_OS" = "Linux" ]; then
             export CC=gcc-14 CXX=g++-14
           fi
 
-          make -j $SKIP_CODECS CC="${CC:-cc}" MOREFLAGS="-march=native"
+          # No -march=native on riscv64 with GCC 14
+          make -j BUILD_ONLY="${BUILD_ONLY}" CC="${CC:-cc}" MOREFLAGS="${{ contains(matrix.os, 'riscv') && '-mtune=generic-ooo' || '-march=native' }}"
 
       - name: Cache Silesia Corpus
         id: cache-silesia
@@ -115,7 +101,7 @@ jobs:
           cat benchmark.md >> $GITHUB_STEP_SUMMARY
 
       - name: Upload Benchmark Result as Artifact
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: benchmark-${{ matrix.os }}-${{ github.sha }}
           path: benchmark.md

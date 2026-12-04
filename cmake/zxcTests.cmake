@@ -49,7 +49,6 @@ if(ZXC_BUILD_TESTS)
         target_include_directories(zxc_lib_static
             PUBLIC
                 $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
-                $<INSTALL_INTERFACE:include>
             PRIVATE
                 ${CMAKE_CURRENT_SOURCE_DIR}/src/lib
                 ${RAPIDHASH_INCLUDE_DIR}
@@ -58,8 +57,7 @@ if(ZXC_BUILD_TESTS)
         # Same settings as the main library
         zxc_apply_lib_flags(zxc_lib_static)
         if(NOT MSVC)
-            target_compile_options(zxc_lib_static PRIVATE
-                $<$<BOOL:${ZXC_NATIVE_ARCH}>:-march=native>)
+            target_compile_options(zxc_lib_static PRIVATE ${ZXC_NATIVE_FLAGS})
             if(PROJECT_IS_TOP_LEVEL)
                 target_compile_options(zxc_lib_static PRIVATE
                     -fomit-frame-pointer -fstrict-aliasing -ffunction-sections -fdata-sections)
@@ -77,8 +75,7 @@ if(ZXC_BUILD_TESTS)
     target_link_libraries(zxc_test PRIVATE ${ZXC_INTERNAL_LIB})
 
     zxc_apply_common_flags(zxc_test)
-    target_compile_options(zxc_test PRIVATE
-        $<$<AND:$<NOT:$<BOOL:${MSVC}>>,$<BOOL:${ZXC_NATIVE_ARCH}>>:-march=native>)
+    target_compile_options(zxc_test PRIVATE ${ZXC_NATIVE_FLAGS})
     # Propagate definitions
     target_compile_definitions(zxc_test PRIVATE
         $<$<BOOL:${MSVC}>:_CRT_SECURE_NO_WARNINGS>)
@@ -92,15 +89,16 @@ if(ZXC_BUILD_TESTS)
 
     target_include_directories(zxc_test PRIVATE src/lib ${RAPIDHASH_INCLUDE_DIR})
 
-    file(STRINGS tests/unit/test_main.c ZXC_TEST_CASE_LINES REGEX "TEST_CASE\\(")
+    file(STRINGS tests/unit/test_main.c ZXC_TEST_CASE_LINES REGEX "TEST_CASE(_DICT)?\\(")
     set(ZXC_TEST_NAMES "")
     foreach(_line IN LISTS ZXC_TEST_CASE_LINES)
-        if(_line MATCHES "TEST_CASE\\(([A-Za-z0-9_]+)\\)")
-            list(APPEND ZXC_TEST_NAMES ${CMAKE_MATCH_1})
+        if(_line MATCHES "TEST_CASE(_DICT)?\\(([A-Za-z0-9_]+)\\)")
+            list(APPEND ZXC_TEST_NAMES ${CMAKE_MATCH_2})
         endif()
     endforeach()
     foreach(_name IN LISTS ZXC_TEST_NAMES)
         add_test(NAME ${_name} COMMAND zxc_test --exact ${_name})
+        set_tests_properties(${_name} PROPERTIES SKIP_RETURN_CODE 77)
     endforeach()
 
     # --- Conformance suite ---------------------------------------------------

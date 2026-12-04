@@ -19,9 +19,9 @@ name: Downstream Builds
 on:
   workflow_dispatch:
   push:
-    branches: [ main ]
+    branches: [ main, 'release/**' ]
   pull_request:
-    branches: [ main, candidate ]
+    branches: [ main, 'release/**' ]
 
 permissions:
   contents: read
@@ -81,14 +81,14 @@ jobs:
             os: freebsd
             arch: x86-64
             version: "14.4"
-            install: sudo env IGNORE_OSVERSION=yes pkg install -y cmake ninja
+            install: sudo env IGNORE_OSVERSION=yes pkg install -y cmake-core ninja
           - name: FreeBSD 15.1 x86_64
             kind: bsd
             runner: ubuntu-latest
             os: freebsd
             arch: x86-64
             version: "15.1"
-            install: sudo env IGNORE_OSVERSION=yes pkg install -y cmake ninja
+            install: sudo env IGNORE_OSVERSION=yes pkg install -y cmake-core ninja
 
     steps:
       - name: Checkout Repository
@@ -135,7 +135,7 @@ jobs:
       # FreeBSD: boot the VM, then build & test inside it via the cpa.sh shell
       - name: Start FreeBSD VM
         if: matrix.kind == 'bsd'
-        uses: cross-platform-actions/action@faa0c6197e94aacf1c5956460152c8380d3560a5 # v1.5.0
+        uses: cross-platform-actions/action@30cde56b87a128507bebea9531205087890ee360 # v1.8.0
         with:
           operating_system: ${{ matrix.os }}
           architecture: ${{ matrix.arch }}
@@ -175,3 +175,16 @@ jobs:
               echo ">>> Completed Build: $LIB_TYPE"
               echo ""
           done
+  nix:
+    name: "Nix flake (${{ matrix.os }})"
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ ubuntu-latest, macos-latest ]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: cachix/install-nix-action@3dc140bfc76c49fbd4dd958429132e3746bcb086
+      - run: nix flake check -L
+      - run: nix build -L .#zxc && ./result/bin/zxc --version

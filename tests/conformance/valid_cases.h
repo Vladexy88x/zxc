@@ -21,7 +21,7 @@
 
 #include <stddef.h>
 
-#include "../../include/zxc_opts.h"
+#include "recipe.h"
 
 #define VC_KB(n) ((size_t)(n) * 1024U)
 #define VC_MB(n) ((size_t)(n) * 1024U * 1024U)
@@ -29,7 +29,7 @@
 typedef struct {
     const char* name; /* <name>.expected -> <name>.zxc */
     const char* dict; /* .zxd basename in the same directory, or NULL */
-    zxc_compress_opts_t opts;
+    recipe_t opts;
 } valid_case_t;
 
 /* Grouped as in README.md "Vector coverage"; keep the two in step. */
@@ -77,6 +77,10 @@ static const valid_case_t VALID_CASES[] = {
     {"dict_seekable_l7",
      "dict_text.zxd",
      {.level = 7, .block_size = VC_KB(512), .checksum_enabled = 1, .seekable = 1}},
+
+    /* A dictionary whose ID is 0: only the header's HAS_DICTIONARY flag tells
+     * it is required. A decoder reading ID 0 as "no dictionary" fails here. */
+    {"dict_id_zero", "dict_id_zero.zxd", {.level = 3, .block_size = VC_KB(512)}},
 };
 
 #define VALID_CASE_COUNT (sizeof(VALID_CASES) / sizeof(VALID_CASES[0]))

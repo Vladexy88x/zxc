@@ -38,8 +38,10 @@
  *
  * @par Creating a seekable archive
  * @code
- * zxc_compress_opts_t opts = { .level = 3, .seekable = 1 };
- * int64_t csize = zxc_compress(src, src_size, dst, dst_cap, &opts);
+ * zxc_cctx* cctx = zxc_create_cctx();
+ * zxc_cctx_set_param(cctx, ZXC_C_SEEKABLE, 1);
+ * int64_t csize = zxc_compress_cctx(cctx, src, src_size, dst, dst_cap);
+ * zxc_free_cctx(cctx);
  * @endcode
  *
  * @par Random-access decompression (buffer-backed)
@@ -283,7 +285,9 @@ ZXC_EXPORT int zxc_seekable_set_checksum(zxc_seekable* s, int enabled);
  *                      archive's dict_id binds the (dict, table) pair. A pair
  *                      no frame uses: @ref ZXC_ERROR_DICT_MISMATCH, on this call,
  *                      unless no frame needs a dictionary: then it is ignored.
- * @return @ref ZXC_OK on success, or a negative @ref zxc_error_t code.
+ * @return @ref ZXC_OK on success, or a negative @ref zxc_error_t code;
+ *         @ref ZXC_ERROR_DICT_UNSUPPORTED when the library was built without
+ *         dictionary support.
  */
 ZXC_EXPORT int zxc_seekable_set_dict(zxc_seekable* s, const void* dict, size_t dict_size,
                                      const void* dict_huf);

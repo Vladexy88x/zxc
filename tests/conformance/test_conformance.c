@@ -21,11 +21,15 @@
 #include "../../include/zxc_dict.h"
 #include "../../include/zxc_error.h"
 #include "../../include/zxc_seekable.h"
+#include "../../include/zxc_stream.h"
 #include "../format/vector_io.h"
 #include "invalid_cases.h"
 #include "valid_cases.h"
 
 /* ---------- helpers ------------------------------------------------------ */
+
+/* Returned by a check that cannot run in this build. */
+#define TEST_SKIPPED 2
 
 static int file_exists(const char* path) {
 #ifdef _WIN32
@@ -129,11 +133,11 @@ static uint8_t* find_dict_for_id(const char* zxc_path, uint32_t target_id, const
         if (n < 0 || (size_t)n >= sizeof(path)) continue;
         size_t sz = 0;
         uint8_t* buf = vio_read_file(path, &sz);
-        if (buf && zxc_dict_get_id(buf, sz) == target_id) {
-            if (zxc_dict_load(buf, sz, content_out, content_size_out, huf_out, NULL) == 0) {
-                FindClose(hf);
-                return buf;
-            }
+        uint32_t id = 0;
+        if (buf && zxc_dict_load(buf, sz, content_out, content_size_out, huf_out, &id) == ZXC_OK &&
+            id == target_id) {
+            FindClose(hf);
+            return buf;
         }
         free(buf);
     } while (FindNextFileA(hf, &fd));
@@ -149,11 +153,11 @@ static uint8_t* find_dict_for_id(const char* zxc_path, uint32_t target_id, const
         if (n < 0 || (size_t)n >= sizeof(path)) continue;
         size_t sz = 0;
         uint8_t* buf = vio_read_file(path, &sz);
-        if (buf && zxc_dict_get_id(buf, sz) == target_id) {
-            if (zxc_dict_load(buf, sz, content_out, content_size_out, huf_out, NULL) == 0) {
-                closedir(dp);
-                return buf;
-            }
+        uint32_t id = 0;
+        if (buf && zxc_dict_load(buf, sz, content_out, content_size_out, huf_out, &id) == ZXC_OK &&
+            id == target_id) {
+            closedir(dp);
+            return buf;
         }
         free(buf);
     }
@@ -178,13 +182,51 @@ static int test_valid_vector(const char* zxc_path, const char* expected_path) {
         return 0;
     }
 
-    /* Auto-detect dictionary: if the archive has a dict_id, find the .zxd */
+    /* Auto-detect dictionary: if the archive needs one, whatever its id, find the .zxd */
     const void* dict = NULL;
     size_t dict_size = 0;
     const void* dict_huf = NULL;
     uint8_t* dict_buf = NULL;
-    uint32_t did = zxc_get_dict_id(comp, comp_sz);
-    if (did != 0) {
+    const uint32_t did = zxc_get_dict_id(comp, comp_sz);
+#ifdef ZXC_NO_DICT
+    /* No dictionary support: every decoder must refuse the vector as such. */
+    if (zxc_requires_dict(comp, comp_sz) == 1) {
+        const size_t cap = expected_sz ? expected_sz : 1;
+        uint8_t* const out = (uint8_t*)malloc(cap);
+        const int64_t r = out ? zxc_decompress(comp, comp_sz, out, cap) : ZXC_ERROR_MEMORY;
+        int64_t rs = ZXC_ERROR_MEMORY, rk = ZXC_ERROR_MEMORY;
+        FILE* const in = tmpfile();
+        FILE* const sink = tmpfile();
+        if (in && sink && fwrite(comp, 1, comp_sz, in) == comp_sz && fseek(in, 0, SEEK_SET) == 0)
+            rs = zxc_stream_decompress(in, sink, NULL);
+        if (in) fclose(in);
+        if (sink) fclose(sink);
+        /* The seekable reader only for a vector with a seek table, and it must open. */
+        zxc_frame_info_t fi;
+        const int seekable =
+            zxc_get_frame_info(comp, comp_sz, &fi, sizeof(fi)) == ZXC_OK && fi.has_seek_table;
+        if (seekable) {
+            zxc_seekable* const s = zxc_seekable_open(comp, comp_sz);
+            rk = s ? (out ? zxc_seekable_decompress_range(s, out, cap, 0, expected_sz)
+                          : ZXC_ERROR_MEMORY)
+                   : ZXC_ERROR_NULL_INPUT;
+            zxc_seekable_free(s);
+        }
+        /* An empty range reads no frame: 0 before any dictionary check. */
+        const int seek_ok =
+            !seekable || rk == ZXC_ERROR_DICT_UNSUPPORTED || (expected_sz == 0 && rk == 0);
+        const int rejected =
+            r == ZXC_ERROR_DICT_UNSUPPORTED && rs == ZXC_ERROR_DICT_UNSUPPORTED && seek_ok;
+        if (!rejected)
+            fprintf(stderr, "FAIL: %s  no-dict build: buffer %lld, stream %lld, seekable %lld\n",
+                    zxc_path, (long long)r, (long long)rs, seekable ? (long long)rk : 0LL);
+        free(out);
+        free(comp);
+        free(expected);
+        return rejected;
+    }
+#endif
+    if (zxc_requires_dict(comp, comp_sz) == 1) {
         dict_buf = find_dict_for_id(zxc_path, did, &dict, &dict_size, &dict_huf);
         if (!dict_buf) {
             fprintf(stderr, "FAIL: %s  requires dict 0x%08X but no matching .zxd found\n", zxc_path,
@@ -212,15 +254,15 @@ static int test_valid_vector(const char* zxc_path, const char* expected_path) {
             ok = 0;
         } else {
             /* A vector that stores checksums only proves the block-checksum
-             * rules if the decoder is asked to check them; the opt is a no-op
-             * on vectors carrying none. Same reason as test_invalid_vector. */
-            zxc_decompress_opts_t dopts = {.checksum_enabled = 1};
-            if (dict) {
-                dopts.dict = dict;
-                dopts.dict_size = dict_size;
-                dopts.dict_huf = dict_huf;
-            }
-            int64_t result = zxc_decompress(comp, comp_sz, output, (size_t)dec_sz, &dopts);
+             * rules if the decoder is asked to check them; the parameter is a
+             * no-op on vectors carrying none. Same reason as test_invalid_vector. */
+            zxc_dctx* const dctx = zxc_create_dctx();
+            int64_t result = dctx ? zxc_dctx_set_param(dctx, ZXC_D_CHECKSUM, 1) : ZXC_ERROR_MEMORY;
+            if (result == ZXC_OK && dict)
+                result = zxc_dctx_set_dict(dctx, dict, dict_size, dict_huf);
+            if (result == ZXC_OK)
+                result = zxc_decompress_dctx(dctx, comp, comp_sz, output, (size_t)dec_sz);
+            zxc_free_dctx(dctx);
             if (result < 0) {
                 fprintf(stderr, "FAIL: %s  decompress failed: %s\n", zxc_path,
                         zxc_error_name((int)result));
@@ -268,6 +310,31 @@ static const invalid_expect_t* expect_for(const char* zxc_path) {
             return &INVALID_EXPECT[i];
     }
     return NULL;
+}
+
+/* The block API sizes its buffers from the capacity: a defect the frame decoder
+ * rejects must not slip through a larger one. */
+static int check_block_api(const char* zxc_path, const uint8_t* comp, const size_t comp_sz,
+                           const int want) {
+    const size_t caps[] = {ZXC_BLOCK_SIZE_MIN, ZXC_BLOCK_SIZE_MAX, ZXC_BLOCK_SIZE_MAX + 1,
+                           (size_t)zxc_decompress_block_bound(ZXC_BLOCK_SIZE_MAX)};
+    const size_t max_cap = caps[sizeof caps / sizeof caps[0] - 1];
+    if (comp_sz < BLK0 + ZXC_BLOCK_HEADER_SIZE) return 0;
+    const size_t blk_sz = ZXC_BLOCK_HEADER_SIZE + zxc_le32(comp + BLK0 + 3);
+    uint8_t* const out = malloc(max_cap);
+    zxc_dctx* const dctx = zxc_create_dctx();
+    int ok = out && dctx && blk_sz <= comp_sz - BLK0;
+    for (size_t i = 0; ok && i < sizeof caps / sizeof caps[0]; i++) {
+        const int64_t got = zxc_decompress_block(dctx, comp + BLK0, blk_sz, out, caps[i]);
+        if (got != want) {
+            fprintf(stderr, "FAIL: %s  block API, capacity %zu: got %lld, expected %s\n", zxc_path,
+                    caps[i], (long long)got, zxc_error_name(want));
+            ok = 0;
+        }
+    }
+    zxc_free_dctx(dctx);
+    free(out);
+    return ok;
 }
 
 static int test_invalid_vector(const char* zxc_path, const char* valid_dir) {
@@ -327,20 +394,42 @@ static int test_invalid_vector(const char* zxc_path, const char* valid_dir) {
     if (output) {
         /* Verify with checksum enabled so checksum/payload-corruption
          * vectors are caught (verification needs both the file flag and
-         * this opt; see zxc_decompress_block in zxc_dispatch.c). */
-        zxc_decompress_opts_t io = {.checksum_enabled = 1};
+         * this parameter; see zxc_decompress_block in zxc_dispatch.c). */
+        zxc_dctx* const dctx = zxc_create_dctx();
+        if (!dctx || zxc_dctx_set_param(dctx, ZXC_D_CHECKSUM, 1) != ZXC_OK) {
+            fprintf(stderr, "FAIL: %s  cannot create a decompression context\n", zxc_path);
+            zxc_free_dctx(dctx);
+            free(output);
+            free(comp);
+            return 0;
+        }
+        const void* io_dict = NULL;
+        size_t io_dict_size = 0;
+        const void* io_dict_huf = NULL;
 
         /* Some defects sit past an earlier gate: a forged dict_id is only
          * reachable once a dictionary is actually offered. */
         uint8_t* dict_buf = NULL;
+#ifdef ZXC_NO_DICT
+        /* No dictionary support: the defect is out of reach. */
+        if (exp->dict) {
+            printf("  SKIP: %s  (built without dictionary support)\n", zxc_path);
+            zxc_free_dctx(dctx);
+            free(output);
+            free(comp);
+            return TEST_SKIPPED;
+        }
+#endif
         if (exp->dict) {
             char dpath[2048];
             snprintf(dpath, sizeof dpath, "%s/%s", valid_dir, exp->dict);
             size_t dsz = 0;
             dict_buf = vio_read_file(dpath, &dsz);
             if (!dict_buf ||
-                zxc_dict_load(dict_buf, dsz, &io.dict, &io.dict_size, &io.dict_huf, NULL) != 0) {
+                zxc_dict_load(dict_buf, dsz, &io_dict, &io_dict_size, &io_dict_huf, NULL) != 0 ||
+                zxc_dctx_set_dict(dctx, io_dict, io_dict_size, io_dict_huf) != ZXC_OK) {
                 fprintf(stderr, "FAIL: %s  cannot load %s\n", zxc_path, dpath);
+                zxc_free_dctx(dctx);
                 free(dict_buf);
                 free(output);
                 free(comp);
@@ -348,14 +437,19 @@ static int test_invalid_vector(const char* zxc_path, const char* valid_dir) {
             }
         }
 
-        int64_t result = zxc_decompress(comp, comp_sz, output, out_cap, &io);
+        int64_t result = zxc_decompress_dctx(dctx, comp, comp_sz, output, out_cap);
+        zxc_free_dctx(dctx);
         free(dict_buf);
         if (result >= 0) {
             fprintf(stderr, "FAIL: %s  should be rejected but decoded %lld bytes\n", zxc_path,
                     (long long)result);
             ok = 0;
         } else {
-            const int want = exp->expected;
+            int want = exp->expected;
+#ifdef ZXC_NO_DICT
+            /* No dictionary support: a missing dictionary is reported as such. */
+            if (want == ZXC_ERROR_DICT_REQUIRED) want = ZXC_ERROR_DICT_UNSUPPORTED;
+#endif
             if ((int)result != want) {
                 fprintf(stderr, "FAIL: %s  rejected as %s, expected %s\n", zxc_path,
                         zxc_error_name((int)result), zxc_error_name(want));
@@ -363,6 +457,7 @@ static int test_invalid_vector(const char* zxc_path, const char* valid_dir) {
             }
         }
         free(output);
+        if (ok && exp->block_api) ok = check_block_api(zxc_path, comp, comp_sz, exp->expected);
     } else {
         fprintf(stderr, "FAIL: %s  out of memory\n", zxc_path);
         ok = 0;
@@ -448,6 +543,14 @@ static int test_recipe(const char* valid_dir, const valid_case_t* vc) {
     char path[2048];
     int ok = 0;
 
+#ifdef ZXC_NO_DICT
+    /* No dictionary support: the recipe cannot be replayed. */
+    if (vc->dict) {
+        printf("  SKIP: %s  (built without dictionary support)\n", vc->name);
+        return TEST_SKIPPED;
+    }
+#endif
+
     snprintf(path, sizeof path, "%s/%s.expected", valid_dir, vc->name);
     size_t in_size = 0;
     uint8_t* input = vio_read_file(path, &in_size);
@@ -466,25 +569,28 @@ static int test_recipe(const char* valid_dir, const valid_case_t* vc) {
     }
 
     /* The .zxd carries the content and its Huffman table; both feed the dict_id. */
-    zxc_compress_opts_t opts = vc->opts;
+    const void* dict = NULL;
+    size_t dict_size = 0;
+    const void* dict_huf = NULL;
     uint8_t* dict_buf = NULL;
     int dict_ok = 1;
     if (vc->dict) {
         snprintf(path, sizeof path, "%s/%s", valid_dir, vc->dict);
         size_t dict_file_size = 0;
         dict_buf = vio_read_file(path, &dict_file_size);
-        dict_ok = dict_buf && zxc_dict_load(dict_buf, dict_file_size, &opts.dict, &opts.dict_size,
-                                            &opts.dict_huf, NULL) == 0;
+        dict_ok = dict_buf &&
+                  zxc_dict_load(dict_buf, dict_file_size, &dict, &dict_size, &dict_huf, NULL) == 0;
         if (!dict_ok) fprintf(stderr, "FAIL: %s  cannot load dictionary %s\n", vc->name, vc->dict);
     }
 
     if (dict_ok) {
-        size_t cap = (size_t)zxc_compress_bound(in_size) + 4096;
+        size_t cap = zxc_compress_bound(in_size) + 4096;
         uint8_t* out = (uint8_t*)malloc(cap);
         if (!out) {
             fprintf(stderr, "FAIL: %s  OOM\n", vc->name);
         } else {
-            int64_t csize = zxc_compress(input, in_size, out, cap, &opts);
+            int64_t csize =
+                recipe_compress(&vc->opts, dict, dict_size, dict_huf, input, in_size, out, cap);
             if (csize <= 0) {
                 fprintf(stderr, "FAIL: %s  compress -> %s\n", vc->name, zxc_error_name((int)csize));
             } else if ((size_t)csize != ref_size || memcmp(out, ref, ref_size) != 0) {
@@ -539,38 +645,46 @@ static int test_invalid_recipe(const char* invalid_dir, invalid_bases_t* bases, 
     return ok;
 }
 
-/* ---------- main --------------------------------------------------------- */
+/* ---------- per-version corpus ------------------------------------------- */
 
-int main(int argc, char** argv) {
-    /* One frozen corpus per format version, <root>/v<N>/. Composing it from the
-     * constant means a bump looks for a corpus that does not exist yet, rather
-     * than testing vectors this decoder could not decode anyway (Sec 10.3). */
-    const char* root = "tests/conformance";
-    if (argc > 1) root = argv[1];
+/* Oldest format a decoder must still read: v9 is frozen as of 1.0 (FORMAT.md
+ * Sec 10.3), so a version-N build decodes every corpus from v9 to vN. */
+#define CONFORMANCE_OLDEST_VERSION 9U
 
+typedef struct {
+    int passed, failed, skipped, total;
+} tally_t;
+
+static void tally(tally_t* t, const int ok) {
+    t->total++;
+    if (ok == TEST_SKIPPED)
+        t->skipped++;
+    else if (ok)
+        t->passed++;
+    else
+        t->failed++;
+}
+
+/* Decodes the valid vectors of <root>/v<version>/ and checks the invalid ones are
+ * rejected. Recipes describe what the current encoder writes, so only the current
+ * corpus is held to them. Returns 0 when a directory is missing. */
+static int test_corpus(const char* root, const unsigned version, tally_t* t) {
+    const int current = version == (unsigned)ZXC_FILE_FORMAT_VERSION;
     char valid_dir[512], invalid_dir[512];
-    snprintf(valid_dir, sizeof valid_dir, "%s/v%u/valid", root, (unsigned)ZXC_FILE_FORMAT_VERSION);
-    snprintf(invalid_dir, sizeof invalid_dir, "%s/v%u/invalid", root,
-             (unsigned)ZXC_FILE_FORMAT_VERSION);
-
-    int passed = 0, failed = 0, total = 0;
+    snprintf(valid_dir, sizeof valid_dir, "%s/v%u/valid", root, version);
+    snprintf(invalid_dir, sizeof invalid_dir, "%s/v%u/invalid", root, version);
 
     {
         char vpath[1024];
-        snprintf(vpath, sizeof vpath, "%s/v%u/FORMAT_VERSION", root,
-                 (unsigned)ZXC_FILE_FORMAT_VERSION);
+        snprintf(vpath, sizeof vpath, "%s/v%u/FORMAT_VERSION", root, version);
         size_t vn = 0;
         uint8_t* vbuf = vio_read_file(vpath, &vn);
         const long declared = vbuf ? strtol((const char*)vbuf, NULL, 10) : -1;
         free(vbuf);
-        total++;
-        if (declared != (long)ZXC_FILE_FORMAT_VERSION) {
+        if (declared != (long)version)
             fprintf(stderr, "FAIL: %s declares version %ld, expected %u\n", vpath, declared,
-                    (unsigned)ZXC_FILE_FORMAT_VERSION);
-            failed++;
-        } else {
-            passed++;
-        }
+                    version);
+        tally(t, declared == (long)version);
     }
 
     /* --- Valid vectors --- */
@@ -579,7 +693,7 @@ int main(int argc, char** argv) {
         name_list_t zxc_files = {0};
         if (list_zxc_files(valid_dir, &zxc_files) < 0) {
             fprintf(stderr, "Cannot open %s\n", valid_dir);
-            return 1;
+            return 0;
         }
 
         for (size_t i = 0; i < zxc_files.count; i++) {
@@ -592,21 +706,18 @@ int main(int argc, char** argv) {
 
             snprintf(exp_path, sizeof exp_path, "%s/%s.expected", valid_dir, stem);
 
-            total++;
+            int ok = 0;
             /* Checked before the .expected lookup, so a stray archive cannot
              * slip past by simply not having one. */
-            if (!valid_case_for(stem)) {
+            if (current && !valid_case_for(stem)) {
                 fprintf(stderr, "FAIL: %s  has no entry in VALID_CASES\n", stem);
-                failed++;
             } else if (!file_exists(exp_path)) {
                 fprintf(stderr, "FAIL: %s  has no .expected file\n", stem);
-                failed++;
             } else if (test_valid_vector(zxc_path, exp_path)) {
                 printf("  PASS: %s\n", stem);
-                passed++;
-            } else {
-                failed++;
+                ok = 1;
             }
+            tally(t, ok);
         }
 
         name_list_free(&zxc_files);
@@ -618,7 +729,7 @@ int main(int argc, char** argv) {
         name_list_t zxc_files = {0};
         if (list_zxc_files(invalid_dir, &zxc_files) < 0) {
             fprintf(stderr, "Cannot open %s\n", invalid_dir);
-            return 1;
+            return 0;
         }
 
         for (size_t i = 0; i < zxc_files.count; i++) {
@@ -629,28 +740,25 @@ int main(int argc, char** argv) {
             snprintf(stem, sizeof stem, "%s", zxc_files.names[i]);
             stem[strlen(stem) - 4] = '\0';
 
-            total++;
-            if (test_invalid_vector(zxc_path, valid_dir)) {
-                printf("  PASS: %s  (correctly rejected)\n", stem);
-                passed++;
-            } else {
-                failed++;
-            }
+            const int ok = test_invalid_vector(zxc_path, valid_dir);
+            if (ok == 1) printf("  PASS: %s  (correctly rejected)\n", stem);
+            tally(t, ok);
         }
 
         name_list_free(&zxc_files);
     }
 
+    if (!current) {
+        printf("\n");
+        return 1;
+    }
+
     /* --- Valid vector recipes --- */
     printf("\n=== Valid vector recipes (%s) ===\n", valid_dir);
     for (size_t i = 0; i < VALID_CASE_COUNT; i++) {
-        total++;
-        if (test_recipe(valid_dir, &VALID_CASES[i])) {
-            printf("  PASS: %s\n", VALID_CASES[i].name);
-            passed++;
-        } else {
-            failed++;
-        }
+        const int ok = test_recipe(valid_dir, &VALID_CASES[i]);
+        if (ok == 1) printf("  PASS: %s\n", VALID_CASES[i].name);
+        tally(t, ok);
     }
 
     /* --- Invalid vector recipes --- */
@@ -659,13 +767,9 @@ int main(int argc, char** argv) {
         invalid_bases_t bases = {0};
         for (size_t i = 0; i < INVALID_EXPECT_COUNT; i++) {
             if (!INVALID_EXPECT[i].generated) continue;
-            total++;
-            if (test_invalid_recipe(invalid_dir, &bases, INVALID_EXPECT[i].name)) {
-                printf("  PASS: %s\n", INVALID_EXPECT[i].name);
-                passed++;
-            } else {
-                failed++;
-            }
+            const int ok = test_invalid_recipe(invalid_dir, &bases, INVALID_EXPECT[i].name);
+            if (ok) printf("  PASS: %s\n", INVALID_EXPECT[i].name);
+            tally(t, ok);
         }
         invalid_bases_free(&bases);
     }
@@ -674,21 +778,32 @@ int main(int argc, char** argv) {
     for (size_t i = 0; i < INVALID_EXPECT_COUNT; i++) {
         char p[1024];
         snprintf(p, sizeof p, "%s/%s.zxc", invalid_dir, INVALID_EXPECT[i].name);
-        total++;
-        if (file_exists(p)) {
-            passed++;
-        } else {
+        const int ok = file_exists(p);
+        if (!ok)
             fprintf(stderr, "FAIL: %s declared in INVALID_EXPECT but the vector is missing\n",
                     INVALID_EXPECT[i].name);
-            failed++;
-        }
+        tally(t, ok);
+    }
+    return 1;
+}
+
+/* ---------- main --------------------------------------------------------- */
+
+int main(int argc, char** argv) {
+    const char* root = "tests/conformance";
+    if (argc > 1) root = argv[1];
+
+    tally_t t = {0};
+    for (unsigned v = CONFORMANCE_OLDEST_VERSION; v <= (unsigned)ZXC_FILE_FORMAT_VERSION; v++) {
+        if (!test_corpus(root, v, &t)) return 1;
     }
 
     /* --- Summary --- */
     printf("\n=== Summary ===\n");
-    printf("Total: %d  Passed: %d  Failed: %d\n", total, passed, failed);
+    printf("Total: %d  Passed: %d  Failed: %d  Skipped: %d\n", t.total, t.passed, t.failed,
+           t.skipped);
 
-    if (failed > 0) {
+    if (t.failed > 0) {
         printf("CONFORMANCE TESTS FAILED.\n");
         return 1;
     }

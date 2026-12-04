@@ -1,0 +1,54 @@
+{
+  "name": "zxc-compress",
+  "version": "1.0.0",
+  "description": "ZXC: High-performance asymmetric lossless compression built for ultra-fast decode - Node.js native addon",
+  "main": "lib/index.js",
+  "types": "lib/index.d.ts",
+  "files": [
+    "lib/",
+    "src/",
+    "zxc-core/",
+    "CMakeLists.txt",
+    "THIRD_PARTY_NOTICES"
+  ],
+  "scripts": {
+    "install": "cmake-js compile",
+    "build": "cmake-js compile",
+    "rebuild": "cmake-js rebuild",
+    "test": "vitest run",
+    "prepack": "node scripts/vendor-core.mjs",
+    "postpack": "node scripts/vendor-core.mjs --clean"
+  },
+  "keywords": [
+    "compression",
+    "decompression",
+    "lossless",
+    "zxc",
+    "performance",
+    "lz77"
+  ],
+  "author": "Bertrand Lebonnois",
+  "license": "BSD-3-Clause",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/hellobertrand/zxc.git",
+    "directory": "bindings/nodejs"
+  },
+  "homepage": "https://github.com/hellobertrand/zxc",
+  "engines": {
+    "node": "^20.17.0 || >=22.9.0"
+  },
+  "dependencies": {
+    "node-addon-api": "^8.5.0",
+    "cmake-js": "^8.0.0"
+  },
+  "devDependencies": {
+    "semver": "^7.7.3",
+    "vitest": "^5.0.2"
+  },
+  "binary": {
+    "napi_versions": [
+      8
+    ]
+  }
+}

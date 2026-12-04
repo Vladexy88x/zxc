@@ -12,6 +12,7 @@ typedef int (*test_fn_t)(void);
 typedef struct {
     const char* name;
     test_fn_t fn;
+    int needs_dict; /* see TEST_CASE_DICT */
 } test_entry_t;
 
 static const test_entry_t g_tests[] = {
@@ -51,12 +52,14 @@ static const test_entry_t g_tests[] = {
     TEST_CASE(test_buffer_api_scratch_buf),
     TEST_CASE(test_min_dist_policy),
     TEST_CASE(test_spl_match_split),
+    TEST_CASE(test_split_budget_pct),
     TEST_CASE(test_buffer_error_codes),
     TEST_CASE(test_decompress_inplace),
     TEST_CASE(test_get_decompressed_size),
     TEST_CASE(test_frame_info),
     TEST_CASE(test_footer_strictness),
     TEST_CASE(test_decompress_fast_vs_safe_path),
+    TEST_CASE(test_decompress_no_tail_margin),
     TEST_CASE(test_max_compressed_size_logic),
     TEST_CASE(test_decompress_empty_frame_null_dst),
 
@@ -66,6 +69,12 @@ static const test_entry_t g_tests[] = {
     TEST_CASE(test_block_api_tiny_capacity),
     TEST_CASE(test_block_api_direct_decode),
     TEST_CASE(test_block_api_large_block_varint),
+    TEST_CASE(test_block_api_invalid_varint),
+    TEST_CASE(test_block_api_bad_header),
+    TEST_CASE(test_block_api_destsize),
+    TEST_CASE(test_block_api_destsize_args),
+    TEST_CASE_DICT(test_block_api_destsize_dict),
+    TEST_CASE(test_block_api_destsize_ctx),
     TEST_CASE(test_decompress_block_bound),
     TEST_CASE(test_decompress_block_safe),
 
@@ -75,9 +84,13 @@ static const test_entry_t g_tests[] = {
     TEST_CASE(test_context_api_seekable_frame),
     TEST_CASE(test_context_api_seekable_compress),
     TEST_CASE(test_cctx_level_raise_reinit),
-    TEST_CASE(test_cctx_zero_opts_defaults),
-    TEST_CASE(test_cctx_zero_opts_creation_values),
+    TEST_CASE(test_cctx_param_contract),
+    TEST_CASE(test_cctx_favor_decode_speed),
+    TEST_CASE(test_dctx_param_contract),
+    TEST_CASE_DICT(test_ctx_dict_copied),
+    TEST_CASE(test_cctx_configured_archives),
     TEST_CASE(test_estimate_cctx_size),
+    TEST_CASE(test_estimate_cctx_memory),
 
     /* --- Static Context API --- */
     TEST_CASE(test_static_ctx_size_query),
@@ -93,9 +106,10 @@ static const test_entry_t g_tests[] = {
     /* --- Stream API --- */
     TEST_CASE(test_null_output_decompression),
     TEST_CASE(test_stream_level_clamp),
+    TEST_CASE(test_stream_favor_decode_speed),
     TEST_CASE(test_stream_corrupt_block_header),
     TEST_CASE(test_stream_dry_run_size),
-    TEST_CASE(test_stream_oversized_dict),
+    TEST_CASE_DICT(test_stream_oversized_dict),
     TEST_CASE(test_invalid_arguments),
     TEST_CASE(test_truncated_input),
     TEST_CASE(test_io_failures),
@@ -118,6 +132,7 @@ static const test_entry_t g_tests[] = {
     TEST_CASE(test_container_frame_walk),
     TEST_CASE(test_container_engine_reuse),
     TEST_CASE(test_container_seekable),
+    TEST_CASE(test_container_seekable_inplace),
 
     /* --- Push Streaming API --- */
     TEST_CASE(test_pstream_roundtrip_basic),
@@ -135,7 +150,7 @@ static const test_entry_t g_tests[] = {
     TEST_CASE(test_pstream_decode_seekable_archive),
     TEST_CASE(test_pstream_compress_after_end_rejected),
     TEST_CASE(test_pstream_compress_drain_block_resume),
-    TEST_CASE(test_pstream_dict_archive_rejected),
+    TEST_CASE_DICT(test_pstream_dict_archive_rejected),
 
     /* --- Format (on-disk) --- */
     TEST_CASE(test_huffman_codec),
@@ -162,40 +177,47 @@ static const test_entry_t g_tests[] = {
     /* --- Misc --- */
     TEST_CASE(test_error_name),
     TEST_CASE(test_library_info_api),
+    TEST_CASE(test_dict_build_support),
+    TEST_CASE(test_ctz_debruijn),
 
     /* --- Dictionary --- */
     TEST_CASE(test_dict_zxd_roundtrip),
     TEST_CASE(test_dict_id_deterministic),
-    TEST_CASE(test_dict_get_id_apis),
-    TEST_CASE(test_dict_buffer_roundtrip),
-    TEST_CASE(test_dict_block_roundtrip),
-    TEST_CASE(test_dict_block_safe_roundtrip),
-    TEST_CASE(test_dict_mismatch_error),
-    TEST_CASE(test_dict_required_error),
+    TEST_CASE_DICT(test_dict_get_id_apis),
+    TEST_CASE_DICT(test_dict_buffer_roundtrip),
+    TEST_CASE_DICT(test_dict_block_roundtrip),
+    TEST_CASE_DICT(test_dict_block_safe_roundtrip),
+    TEST_CASE_DICT(test_dict_mismatch_error),
+    TEST_CASE_DICT(test_dict_required_error),
     TEST_CASE(test_dict_no_dict_compat),
-    TEST_CASE(test_dict_stream_roundtrip),
-    TEST_CASE(test_dict_large_dict_roundtrip),
-    TEST_CASE(test_dict_safe_loop_backref),
-    TEST_CASE(test_dict_seekable_roundtrip),
-    TEST_CASE(test_dict_train_roundtrip),
+    TEST_CASE_DICT(test_dict_stream_roundtrip),
+    TEST_CASE_DICT(test_dict_large_dict_roundtrip),
+    TEST_CASE_DICT(test_dict_safe_loop_backref),
+    TEST_CASE_DICT(test_dict_seekable_roundtrip),
+    TEST_CASE_DICT(test_dict_train_roundtrip),
     TEST_CASE(test_dict_train_no_frequent_patterns),
-    TEST_CASE(test_dict_seekable_mt_roundtrip),
-    TEST_CASE(test_dict_stream_dict_id_checks),
-    TEST_CASE(test_dict_seekable_dict_id_checks),
-    TEST_CASE(test_dict_dctx_roundtrip),
-    TEST_CASE(test_dict_static_dctx_rejected),
-    TEST_CASE(test_dict_cctx_roundtrip),
-    TEST_CASE(test_dict_block_cctx_dict_reinit),
-    TEST_CASE(test_dict_ctx_table_cache_recovers),
-    TEST_CASE(test_dict_ctx_table_without_dict),
-    TEST_CASE(test_dict_oversized_rejected_everywhere),
-    TEST_CASE(test_dict_block_huf_roundtrip),
-    TEST_CASE(test_dict_block_stored_block_size),
-    TEST_CASE(test_dict_id_collision_caught_by_checksum),
-    TEST_CASE(test_dict_checksum_cross_paths),
+    TEST_CASE(test_dict_train_size_overflow),
+    TEST_CASE(test_dict_huf_train_over_budget),
+    TEST_CASE_DICT(test_dict_seekable_mt_roundtrip),
+    TEST_CASE_DICT(test_dict_stream_dict_id_checks),
+    TEST_CASE_DICT(test_dict_id_zero),
+    TEST_CASE_DICT(test_dict_seekable_dict_id_checks),
+    TEST_CASE_DICT(test_dict_dctx_roundtrip),
+    TEST_CASE_DICT(test_dict_static_dctx_rejected),
+    TEST_CASE_DICT(test_dict_cctx_roundtrip),
+    TEST_CASE_DICT(test_dict_block_cctx_dict_reinit),
+    TEST_CASE_DICT(test_dict_block_seed_snapshot),
+    TEST_CASE_DICT(test_dict_ctx_table_cache_recovers),
+    TEST_CASE_DICT(test_dict_ctx_table_without_dict),
+    TEST_CASE_DICT(test_dict_oversized_rejected_everywhere),
+    TEST_CASE_DICT(test_dict_block_huf_roundtrip),
+    TEST_CASE_DICT(test_dict_block_stored_block_size),
+    TEST_CASE_DICT(test_dict_id_collision_caught_by_checksum),
+    TEST_CASE_DICT(test_dict_checksum_cross_paths),
+    TEST_CASE_DICT(test_dict_nodict_frame_isolated),
     TEST_CASE(test_dict_huf_zxd_roundtrip),
-    TEST_CASE(test_dict_huf_table_roundtrip),
-    TEST_CASE(test_dict_huf_degenerate_corpus),
+    TEST_CASE_DICT(test_dict_huf_table_roundtrip),
+    TEST_CASE_DICT(test_dict_huf_degenerate_corpus),
 
     /* --- Seekable (single-threaded) --- */
     TEST_CASE(test_seekable_table_sizes),
@@ -234,6 +256,7 @@ static const test_entry_t g_tests[] = {
     TEST_CASE(test_seekable_corrupted_block_checksum),
     TEST_CASE(test_seekable_swapped_blocks_caught),
     TEST_CASE(test_seekable_range_reports_short_reads),
+    TEST_CASE(test_seekable_invalid_varint_code),
     TEST_CASE(test_seekable_work_buf_tail_pad),
 };
 
@@ -283,12 +306,19 @@ int main(int argc, char** argv) {
 
     int total_failures = 0;
     int ran = 0;
+    int skipped = 0;
 
     for (size_t i = 0; i < g_tests_count; i++) {
         if (filter) {
             const int match = exact ? (strcmp(g_tests[i].name, filter) == 0)
                                     : (strstr(g_tests[i].name, filter) != NULL);
             if (!match) continue;
+        }
+        if (g_tests[i].needs_dict && !TEST_HAS_DICT) {
+            printf("SKIPPED: %s (library built without dictionary support)\n", g_tests[i].name);
+            ran++;
+            skipped++;
+            continue;
         }
         if (!g_tests[i].fn()) total_failures++;
         ran++;
@@ -298,6 +328,9 @@ int main(int argc, char** argv) {
         printf("No tests matched filter \"%s\"%s.\n", filter, exact ? " (exact)" : "");
         return 1;
     }
+
+    if (total_failures == 0 && skipped == ran) return TEST_SKIP_EXIT_CODE;
+    if (skipped) printf("%d tests skipped.\n", skipped);
 
     if (total_failures > 0) {
         printf("FAILED: %d tests failed.\n", total_failures);

@@ -8,12 +8,15 @@ Vendoring into a libc-less target (a kernel module, a firmware) has its own tree
 ## Release archives
 
 Pick the archive for your platform on the [Releases page](https://github.com/hellobertrand/zxc/releases)
-— `zxc-<version>-linux-{x86_64,arm64}.tar.gz`, `zxc-<version>-macos-arm64.tar.gz`, or `zxc-<version>-windows-{x86_64,arm64}.zip`.
+— `zxc-<version>-linux-{x86_64,arm64}.tar.gz`, `zxc-<version>-macos-{arm64,x86_64}.tar.gz`, or `zxc-<version>-windows-{x86_64,arm64}.zip`.
+Both macOS archives need macOS 15.0 or later; on earlier versions,
+[build from source](#building-from-source-cmake).
 x86_64 builds dispatch AVX2/AVX-512 at runtime; ARM64 builds carry NEON. `zxc-<version>.tar.gz` is
 the canonical source, reproducible with
 `git archive --format=tar --prefix=zxc-<version>/ v<version> | gzip -n -9`; `zxc-<version>.tar.zxc`
-is that same tar compressed with `zxc -7`, readable only by a `zxc` whose format version matches, so
-keep the `.tar.gz` for archival.
+is that same tar compressed with `zxc -7`. From 1.0.0 on, any `zxc` that implements its format
+version or a later one reads it (`FORMAT.md` §10.3); before 1.0.0, only a `zxc` of the same format
+version does. The `.tar.gz` needs no `zxc` at all.
 
 Verify before extracting — the manifest is signed, so check it first:
 
@@ -118,7 +121,8 @@ Installing into a system prefix needs `sudo` on Unix or an elevated shell on Win
 | `ZXC_BUILD_TESTS` | ON | OFF | Build unit tests |
 | `ZXC_INSTALL` | ON | OFF | Generate install rules (headers, pkg-config, CMake package) |
 | `ZXC_ENABLE_COVERAGE` | OFF | OFF | Enable code coverage generation (disables LTO/PGO) |
-| `ZXC_DISABLE_SIMD` | OFF | OFF | Disable hand-written SIMD paths (AVX2/AVX512/NEON) |
+| `ZXC_BUILD_SIMD_VARIANTS` | `all` | `all` | SIMD variants to build: `all`, `decoder` or `minimal` (see [Trimming the library](#trimming-the-library)) |
+| `ZXC_ENABLE_DICT` | ON | ON | Support dictionary frames (compression and decompression) |
 | `ZXC_USE_SYSTEM_RAPIDHASH` | OFF | OFF | Use a system-installed `rapidhash.h` instead of the vendored copy |
 | `RAPIDHASH_INCLUDE_DIR` | *(found)* | *(found)* | Directory holding a system `rapidhash.h`, when `find_path` cannot locate it |
 
@@ -139,12 +143,41 @@ cmake -B build -DZXC_BUILD_CLI=OFF -DZXC_BUILD_TESTS=OFF
 # Code coverage build
 cmake -B build -DZXC_ENABLE_COVERAGE=ON
 
-# Disable explicit SIMD code paths (compiler auto-vectorisation is unaffected)
-cmake -B build -DZXC_DISABLE_SIMD=ON
-
 # Warnings as errors, as CI builds (CMake 3.24+)
 cmake -B build -DCMAKE_COMPILE_WARNING_AS_ERROR=ON
+
+# RISC-V CPU with fast misaligned accesses (e.g. T-Head C910): GCC 14+
+# (Clang: -mno-scalar-strict-align). Cores that trap on them get much slower.
+cmake -B build -DCMAKE_C_FLAGS="-mtune=generic-ooo"
 ```
+
+### Trimming the library
+
+By default the codec is built once per SIMD tier of the target (baseline, AVX2 and
+AVX-512 on x86-64; baseline and NEON on 32-bit ARM) and the tier is selected at run
+time. Each tier is a full copy of the codec, which a size-sensitive static link may
+not want. `ZXC_BUILD_SIMD_VARIANTS` trades those copies away without changing the format or the
+API: every such build reads what any other build wrote.
+
+| `ZXC_BUILD_SIMD_VARIANTS` | Encoder | LZ decoder | Entropy decoder (levels 6-7) |
+|---------------------|---------|------------|------------------------------|
+| `all` (default) | every tier | every tier | every tier |
+| `decoder` | baseline | baseline, AVX2 / NEON | baseline, AVX2 / NEON |
+| `minimal` | baseline | baseline | baseline, AVX2 / NEON |
+
+The baseline tier keeps its intrinsics (SSE2 on x86-64, NEON on AArch64). Without an AVX-512
+variant, AVX-512 CPUs run the AVX2 one.
+
+`ZXC_ENABLE_DICT=OFF` removes dictionary support. Unlike `ZXC_BUILD_SIMD_VARIANTS`, it changes what
+the library accepts: installing a dictionary, or reading an archive written with one,
+returns `ZXC_ERROR_DICT_UNSUPPORTED`.
+
+```bash
+# Small static library without dictionary support
+cmake -B build -DZXC_BUILD_SIMD_VARIANTS=minimal -DZXC_ENABLE_DICT=OFF
+```
+
+The Meson build has the same switches: `-Dbuild_simd_variants=` and `-Ddict=`.
 
 ### Profile-Guided Optimization (PGO — Clang and GCC, single-config generators)
 
@@ -198,7 +231,7 @@ zxc can be vendored directly into a CMake build, either as a git submodule with
 include(FetchContent)
 FetchContent_Declare(zxc
     GIT_REPOSITORY https://github.com/hellobertrand/zxc.git
-    GIT_TAG        v0.15.0
+    GIT_TAG        v1.0.0
 )
 FetchContent_MakeAvailable(zxc)
 
@@ -273,8 +306,13 @@ skipped automatically).
 |--------|---------|-------------|
 | `build_cli` | `false` | Build the command-line interface |
 | `use_system_rapidhash` | `false` | Use a system-installed `rapidhash.h` instead of the vendored copy |
+| `build_simd_variants` | `all` | SIMD variants to build: `all`, `decoder` or `minimal` |
+| `dict` | `true` | Support dictionary frames (compression and decompression) |
 
 `use_system_rapidhash` mirrors `ZXC_USE_SYSTEM_RAPIDHASH` in the CMake build,
 with the same setup-time check. It has no equivalent of `RAPIDHASH_INCLUDE_DIR`:
 Meson probes the compiler's default search path, so a header installed elsewhere
 is reached with `-Dc_args=-I<dir>`.
+
+`build_simd_variants` and `dict` mirror `ZXC_BUILD_SIMD_VARIANTS` and `ZXC_ENABLE_DICT`; see
+[Trimming the library](#trimming-the-library).
