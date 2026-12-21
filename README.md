@@ -202,7 +202,7 @@ Apple M3 (ARM64)
 - **O(1) random access.** An optional seek table (`-S`) decompresses any block without reading the rest.
 - **Decodes in place.** One buffer instead of two, zero allocations with a static context: made for firmware, FOTA and bootloaders ([details](#in-place-decompression)).
 - **Small payloads too.** A trained dictionary recovers ratio on 4–128 KB blocks ([details](#dictionary-compression)).
-- **Runs everywhere.** x86_64, ARM64, ARMv7, ARMv6, RISC-V, POWER, s390x, i386, with hand-tuned SIMD (AVX2/AVX-512/NEON).
+- **Runs everywhere.** x86_64, ARM64, ARMv7, ARMv6, RISC-V, LoongArch, POWER, s390x, i386, with hand-tuned SIMD (AVX2/AVX-512/NEON/LSX).
 - **Production-grade.** Continuously fuzzed by OSS-Fuzz, ASan/UBSan/Valgrind-clean, a [specified wire format](docs/FORMAT.md) with conformance vectors, signed releases, BSD-3-Clause.
 
 **Used in** [ClickHouse](https://clickhouse.com/docs/reference/statements/create/table/codec) (beta column codec) · **Packaged in** Debian 14, Ubuntu 26.10, Homebrew, vcpkg, Conan, Winget, Scoop · **Benchmarked in** lzbench & TurboBench
@@ -415,7 +415,7 @@ The archive records only the dictionary's `dict_id`: decompressing without it re
 `ZXC_ERROR_DICT_REQUIRED`, with the wrong one `ZXC_ERROR_DICT_MISMATCH`. From C:
 [EXAMPLES.md](docs/EXAMPLES.md#using-a-pre-trained-dictionary) and
 [API.md §11b](docs/API.md#11b-dictionary-api). Wire format:
-[FORMAT.md §12](docs/FORMAT.md#12-pre-trained-dictionary-support).
+[FORMAT.md, Pre-Trained Dictionary Support](docs/FORMAT.md#pre-trained-dictionary-support).
 
 ## Block Size Tuning
 
@@ -462,3 +462,4 @@ Licensed under the **BSD 3-Clause License**. See LICENSE for details; bundled th
 
 **Acknowledgements:**
 - **[PivCo-Huffman](https://github.com/MarcinZukowski/pivco-huffman)** (PIVoted COding) by [Marcin Żukowski](https://github.com/MarcinZukowski) - the level-ordered layout and merge-based decode of ZXC's Huffman sections follow its design; implemented independently here. Special thanks to [Dougall Johnson](https://github.com/dougallj), whose idea of jointly nudging flat and length codes is behind the level 6 / 7 decode speedups.
+- **[GCC Compile Farm](https://portal.cfarm.net/)** - for access to real machines across the architectures ZXC supports, used to build and test it beyond emulation.

@@ -20,9 +20,9 @@
  *    (zxc_huf_calc_size returns SIZE_MAX for unencodable candidates);
  *  - PivCo section encode/decode: the code is classical canonical Huffman,
  *    only the bit LAYOUT differs -- bits are grouped by tree level into
- *    per-node branch runs (see the section banner below and FORMAT.md
- *    section 5.2.1), so decoding runs data-parallel list merges
- *    (NEON TBL / SSSE3 pshufb / AVX-512-VBMI2 vpexpandb kernels, plus flat
+ *    per-node branch runs (see the section banner below and FORMAT.md,
+ *    Huffman Literal Section), so decoding runs data-parallel list merges
+ *    (NEON TBL / SSSE3 pshufb / AVX-512-VBMI2 vpexpandb / LSX vshuf.b kernels, plus flat
  *    subtree unpacking and a leaf-pair fast path) instead of a serial
  *    bit chain.
  *
@@ -1336,9 +1336,15 @@ int zxc_huf_dict_tree_build(const uint8_t* RESTRICT packed_lengths, zxc_pivco_tr
         i += (w);                   \
     } while (0)
 
-#if defined(ZXC_USE_NEON64) && !defined(__ARM_FEATURE_CSSC)
-// Before FEAT_CSSC, AArch64 counts bits through a vector register: four
-// instructions per byte in the merge loop, against one load from here.
+// Vector merge and leaf-pair kernels: the portable loops only finish them.
+#if defined(ZXC_USE_NEON64) || defined(ZXC_USE_NEON32) || defined(ZXC_USE_AVX512) || \
+    defined(ZXC_USE_AVX2) || (defined(ZXC_USE_SSE2) && defined(__SSSE3__))
+#define ZXC_PIVCO_VECTOR_KERNELS
+#endif
+
+#if !defined(__POPCNT__) && !defined(__ARM_FEATURE_CSSC) && \
+    (defined(ZXC_USE_NEON64) || !defined(ZXC_PIVCO_VECTOR_KERNELS))
+// No scalar popcount instruction: one load beats NEON or a libgcc call.
 #define ZXC_PC2(n) (n), (n) + 1, (n) + 1, (n) + 2
 #define ZXC_PC4(n) ZXC_PC2(n), ZXC_PC2((n) + 1), ZXC_PC2((n) + 1), ZXC_PC2((n) + 2)
 #define ZXC_PC6(n) ZXC_PC4(n), ZXC_PC4((n) + 1), ZXC_PC4((n) + 1), ZXC_PC4((n) + 2)
@@ -1347,8 +1353,28 @@ static const uint8_t zxc_pivco_popcnt8_tab[256] = {ZXC_PC6(0), ZXC_PC6(1), ZXC_P
 #undef ZXC_PC4
 #undef ZXC_PC2
 #define ZXC_PIVCO_POPCNT8(b) ((int)zxc_pivco_popcnt8_tab[b])
-#elif defined(ZXC_USE_NEON64)
+#else
 #define ZXC_PIVCO_POPCNT8(b) zxc_pivco_popcnt32(b)
+#endif
+
+#ifndef ZXC_PIVCO_VECTOR_KERNELS
+/**
+ * @brief Gathers eight bytes of @p comb into one word.
+ *
+ * Byte j of the result is `comb[byte j of ix]`. Written out: GCC -O2 does not
+ * unroll the loop form.
+ *
+ * @param[in] comb Merge scratch: L at offset 0, R at offset 16.
+ * @param[in] ix   Eight lane indices in [0, 31], one per byte, first in the low byte.
+ * @return The eight selected bytes, first in the low byte (store little-endian).
+ */
+static ZXC_ALWAYS_INLINE uint64_t zxc_pivco_select8(const uint8_t* RESTRICT comb,
+                                                    const uint64_t ix) {
+    return (uint64_t)comb[(uint8_t)ix] | (uint64_t)comb[(uint8_t)(ix >> 8)] << 8 |
+           (uint64_t)comb[(uint8_t)(ix >> 16)] << 16 | (uint64_t)comb[(uint8_t)(ix >> 24)] << 24 |
+           (uint64_t)comb[(uint8_t)(ix >> 32)] << 32 | (uint64_t)comb[(uint8_t)(ix >> 40)] << 40 |
+           (uint64_t)comb[(uint8_t)(ix >> 48)] << 48 | (uint64_t)comb[(uint8_t)(ix >> 56)] << 56;
+}
 #endif
 
 /**
@@ -1382,6 +1408,20 @@ static ZXC_ALWAYS_INLINE void zxc_pivco_merge(uint8_t* RESTRICT out, const uint8
         const uint8x8_t ib = vld1_u8(zxc_pivco_idxb_pre[pc0][b1]);
         vst1q_u8(out + i, vqtbl2q_u8(tb, vcombine_u8(ia, ib)));
         const size_t pc = pc0 + (size_t)ZXC_PIVCO_POPCNT8(b1);
+        ZXC_PIVCO_MERGE_STEP(16, pc);
+    }
+#elif defined(ZXC_USE_LSX)
+    // 16 outputs per step, as on NEON64; the table lanes all sit in [0, 31].
+    while (i + 16 <= n) {
+        const uint8_t b0 = bits[i >> 3];
+        const uint8_t b1 = bits[(i >> 3) + 1];
+        const __m128i vl = __lsx_vld(L + lp, 0);
+        const __m128i vr = __lsx_vld(R + rp, 0);
+        const int pc0 = zxc_pivco_popcnt32(b0);
+        const __m128i ia = __lsx_vldrepl_d(zxc_pivco_idxa_u8[b0], 0);
+        const __m128i ib = __lsx_vldrepl_d(zxc_pivco_idxb_pre[pc0][b1], 0);
+        __lsx_vst(__lsx_vshuf_b(vr, vl, __lsx_vilvl_d(ib, ia)), out + i, 0);
+        const int pc = pc0 + zxc_pivco_popcnt32(b1);
         ZXC_PIVCO_MERGE_STEP(16, pc);
     }
 #else /* x86 tiers */
@@ -1509,16 +1549,33 @@ static ZXC_ALWAYS_INLINE void zxc_pivco_merge(uint8_t* RESTRICT out, const uint8
     }
 #endif
 #endif /* x86 tiers */
-    // Portable 8-output path: byte selects from a 24-byte scratch laid out
-    // as the low half of the 32-lane view the shared index tables assume
-    // (L at offset 0, R at offset 16).
+    // Portable paths: L at comb[0], R at comb[16], as the index tables expect.
+#ifndef ZXC_PIVCO_VECTOR_KERNELS
+    while (i + 16 <= n) {
+        const uint8_t b0 = bits[i >> 3];
+        const uint8_t b1 = bits[(i >> 3) + 1];
+        uint8_t comb[32];
+        ZXC_MEMCPY(comb, L + lp, 16);
+        ZXC_MEMCPY(comb + 16, R + rp, 16);
+        const int pc0 = ZXC_PIVCO_POPCNT8(b0);
+        zxc_store_le64(out + i, zxc_pivco_select8(comb, zxc_le64(zxc_pivco_idxa_u8[b0])));
+        zxc_store_le64(out + i + 8, zxc_pivco_select8(comb, zxc_le64(zxc_pivco_idxb_pre[pc0][b1])));
+        const int pc = pc0 + ZXC_PIVCO_POPCNT8(b1);
+        ZXC_PIVCO_MERGE_STEP(16, pc);
+    }
+#endif
     while (i + 8 <= n) {
         const uint8_t b = bits[i >> 3];
         uint8_t comb[24];
         ZXC_MEMCPY(comb, L + lp, 8);
         ZXC_MEMCPY(comb + 16, R + rp, 8);
+#ifdef ZXC_PIVCO_VECTOR_KERNELS
+        // Rolled: unrolled costs GCC's NEON decode 1-2 % at L7.
         const uint8_t* ix = zxc_pivco_idxa_u8[b];
         for (int j = 0; j < 8; j++) out[i + (size_t)j] = comb[ix[j]];
+#else
+        zxc_store_le64(out + i, zxc_pivco_select8(comb, zxc_le64(zxc_pivco_idxa_u8[b])));
+#endif
         const int pc = zxc_pivco_popcnt32(b);
         ZXC_PIVCO_MERGE_STEP(8, pc);
     }
@@ -1531,16 +1588,84 @@ static ZXC_ALWAYS_INLINE void zxc_pivco_merge(uint8_t* RESTRICT out, const uint8
 #undef ZXC_PIVCO_MERGE_STEP
 #undef ZXC_PIVCO_POPCNT8
 
+#if defined(ZXC_USE_LSX)
+/**
+ * @brief LSX flat unpack for the widths that straddle bytes (D = 3, 5, 6).
+ *
+ * The NEON64 window scheme, 16 codes and exactly 2*D source bytes per step.
+ * @p D must be a constant: it folds the tables and the loads.
+ *
+ * @return Codes decoded, a multiple of 16.
+ */
+static ZXC_ALWAYS_INLINE size_t zxc_pivco_unpack_flat_win_lsx(uint8_t* RESTRICT out, const size_t n,
+                                                              const int D,
+                                                              const uint8_t* RESTRICT bits,
+                                                              const uint8_t* RESTRICT c2s) {
+    ZXC_ALIGN(16) uint8_t wa[16];
+    ZXC_ALIGN(16) uint8_t wb[16];
+    ZXC_ALIGN(16) uint16_t sh[8];
+    for (int q = 0; q < 8; q++) {
+        const int ba = (q * D) >> 3;
+        wa[2 * q] = (uint8_t)ba;
+        wa[2 * q + 1] = (uint8_t)(ba + 1);
+        wb[2 * q] = (uint8_t)(ba + D);
+        wb[2 * q + 1] = (uint8_t)(ba + D + 1);
+        sh[q] = (uint16_t)((q * D) & 7);
+    }
+    const __m128i vwa = __lsx_vld(wa, 0);
+    const __m128i vwb = __lsx_vld(wb, 0);
+    const __m128i vsh = __lsx_vld(sh, 0);
+    const __m128i vmask = __lsx_vreplgr2vr_h((1 << D) - 1);
+    ZXC_ALIGN(16) uint8_t tab[64];
+    for (int e = 0; e < 64; e++) tab[e] = c2s[e & ((1 << D) - 1)];
+    const __m128i t0 = __lsx_vld(tab, 0);
+    const __m128i t1 = __lsx_vld(tab, 16);
+    const __m128i zero = __lsx_vldi(0);
+    size_t i = 0;
+    while (i + 16 <= n) {
+        const uint8_t* const src = bits + ((i * (size_t)D) >> 3);
+        __m128i raw;
+        if (D == 3) {
+            raw = __lsx_vinsgr2vr_w(zero, (int)zxc_le32(src), 0);
+            raw = __lsx_vinsgr2vr_h(raw, zxc_le16(src + 4), 2);
+        } else {
+            raw = __lsx_vinsgr2vr_d(zero, (long)zxc_le64(src), 0);
+            if (D == 5)
+                raw = __lsx_vinsgr2vr_h(raw, zxc_le16(src + 8), 4);
+            else
+                raw = __lsx_vinsgr2vr_w(raw, (int)zxc_le32(src + 8), 2);
+        }
+        const __m128i cA = __lsx_vand_v(__lsx_vsrl_h(__lsx_vshuf_b(raw, raw, vwa), vsh), vmask);
+        const __m128i cB = __lsx_vand_v(__lsx_vsrl_h(__lsx_vshuf_b(raw, raw, vwb), vsh), vmask);
+        const __m128i codes = __lsx_vpickev_b(cB, cA);
+        __m128i sym;
+        if (D == 6) {
+            // vshuf.b reaches 32 entries: bit 5 picks the table pair.
+            const __m128i ix = __lsx_vandi_b(codes, 0x1F);
+            const __m128i lo = __lsx_vshuf_b(t1, t0, ix);
+            const __m128i hi = __lsx_vshuf_b(__lsx_vld(tab, 48), __lsx_vld(tab, 32), ix);
+            sym = __lsx_vbitsel_v(hi, lo, __lsx_vslei_bu(codes, 31));
+        } else {
+            sym = __lsx_vshuf_b(t1, t0, codes);
+        }
+        __lsx_vst(sym, out + i, 0);
+        i += 16;
+    }
+    return i;
+}
+#endif /* ZXC_USE_LSX */
+
 /**
  * @brief Decode a flat subtree's packed D-bit code run into symbols.
  *
  * codes are packed LSB-first, D in [2, ZXC_HUF_MAX_CODE_LEN_ULTRA]; c2s maps
  * a packed path to its leaf symbol. SIMD paths cover D = 2..6 (in-register
  * unpack, then one table lookup over the subtree's 2^D entries); the scalar
- * bit-reader handles every D.
+ * paths handle every D. @p bits_avail bytes from @p bits are readable.
  */
 static void zxc_pivco_unpack_flat(uint8_t* RESTRICT out, const size_t n, const int D,
-                                  const uint8_t* RESTRICT bits, const uint8_t* RESTRICT c2s) {
+                                  const uint8_t* RESTRICT bits, const size_t bits_avail,
+                                  const uint8_t* RESTRICT c2s) {
     size_t i = 0;
 #if defined(ZXC_USE_NEON64)
     if (D == 2) {
@@ -2007,7 +2132,63 @@ static void zxc_pivco_unpack_flat(uint8_t* RESTRICT out, const size_t n, const i
         }
     }
 #endif /* AVX-512 VBMI, else AVX2 + SSE */
+#elif defined(ZXC_USE_LSX)
+    if (D == 2) {
+        ZXC_ALIGN(16) uint8_t c2s16[16];
+        for (int k = 0; k < 16; k++) c2s16[k] = c2s[k & 3];
+        const __m128i vc2s = __lsx_vld(c2s16, 0);
+        static const ZXC_ALIGN(16)
+            uint8_t rep4[16] = {0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3};
+        static const ZXC_ALIGN(16)
+            uint8_t sh2[16] = {0, 2, 4, 6, 0, 2, 4, 6, 0, 2, 4, 6, 0, 2, 4, 6};
+        const __m128i vrep = __lsx_vld(rep4, 0);
+        const __m128i vsh = __lsx_vld(sh2, 0);
+        while (i + 16 <= n) {
+            const __m128i raw = __lsx_vldrepl_w(bits + ((i * 2) >> 3), 0);
+            const __m128i rep = __lsx_vshuf_b(raw, raw, vrep);
+            const __m128i codes = __lsx_vandi_b(__lsx_vsrl_b(rep, vsh), 0x03);
+            __lsx_vst(__lsx_vshuf_b(vc2s, vc2s, codes), out + i, 0);
+            i += 16;
+        }
+    } else if (D == 4) {
+        const __m128i vc2s = __lsx_vld(c2s, 0);
+        static const ZXC_ALIGN(16)
+            uint8_t rep2[16] = {0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7};
+        static const ZXC_ALIGN(16)
+            uint8_t sh4[16] = {0, 4, 0, 4, 0, 4, 0, 4, 0, 4, 0, 4, 0, 4, 0, 4};
+        const __m128i vrep = __lsx_vld(rep2, 0);
+        const __m128i vsh = __lsx_vld(sh4, 0);
+        while (i + 16 <= n) {
+            const __m128i raw = __lsx_vldrepl_d(bits + ((i * 4) >> 3), 0);
+            const __m128i rep = __lsx_vshuf_b(raw, raw, vrep);
+            const __m128i codes = __lsx_vandi_b(__lsx_vsrl_b(rep, vsh), 0x0F);
+            __lsx_vst(__lsx_vshuf_b(vc2s, vc2s, codes), out + i, 0);
+            i += 16;
+        }
+    } else if (D == 3) {
+        i = zxc_pivco_unpack_flat_win_lsx(out, n, 3, bits, c2s);
+    } else if (D == 5) {
+        i = zxc_pivco_unpack_flat_win_lsx(out, n, 5, bits, c2s);
+    } else if (D == 6) {
+        i = zxc_pivco_unpack_flat_win_lsx(out, n, 6, bits, c2s);
+    }
 #endif
+    // i is a multiple of 8: eight codes start on a byte and span D bytes.
+    if (D <= 8) {
+        const uint32_t m = (1U << D) - 1U;
+        while (i + 8 <= n && (i >> 3) * (size_t)D + 8 <= bits_avail) {
+            const uint64_t w = zxc_le64(bits + (i >> 3) * (size_t)D);
+            out[i] = c2s[w & m];
+            out[i + 1] = c2s[(w >> D) & m];
+            out[i + 2] = c2s[(w >> (2 * D)) & m];
+            out[i + 3] = c2s[(w >> (3 * D)) & m];
+            out[i + 4] = c2s[(w >> (4 * D)) & m];
+            out[i + 5] = c2s[(w >> (5 * D)) & m];
+            out[i + 6] = c2s[(w >> (6 * D)) & m];
+            out[i + 7] = c2s[(w >> (7 * D)) & m];
+            i += 8;
+        }
+    }
     // Generic scalar bit-reader (any D).
     {
         uint64_t bitpos = i * (uint64_t)D;
@@ -2120,6 +2301,38 @@ static ZXC_ALWAYS_INLINE void zxc_pivco_emit_leaf_pair(uint8_t* RESTRICT out, co
         i += 16;
     }
 #endif /* AVX-512, else AVX2 + SSE */
+#elif defined(ZXC_USE_LSX)
+    static const ZXC_ALIGN(32)
+        uint8_t rep_idx[32] = {0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1,
+                               2, 2, 2, 2, 2, 2, 2, 2, 3, 3, 3, 3, 3, 3, 3, 3};
+    static const ZXC_ALIGN(32)
+        uint8_t bit_sel[32] = {1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128,
+                               1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128};
+    const __m128i vsym0 = __lsx_vreplgr2vr_b(sym0);
+    const __m128i vdelta = __lsx_vreplgr2vr_b(sym0 ^ sym1);
+    const __m128i vrep = __lsx_vld(rep_idx, 0);
+    const __m128i vsel = __lsx_vld(bit_sel, 0);
+    while (i + 16 <= n) {
+        const __m128i ctrl = __lsx_vldrepl_h(bits + (i >> 3), 0);
+        const __m128i rep = __lsx_vshuf_b(ctrl, ctrl, vrep);
+        const __m128i mask = __lsx_vseq_b(__lsx_vand_v(rep, vsel), vsel);
+        __lsx_vst(__lsx_vxor_v(vsym0, __lsx_vand_v(vdelta, mask)), out + i, 0);
+        i += 16;
+    }
+#endif
+#ifndef ZXC_PIVCO_VECTOR_KERNELS
+    {
+        // Byte j keeps bit j; + 0x7F carries it to bit 7.
+        const uint64_t ones = 0x0101010101010101ULL;
+        const uint64_t v0 = ones * sym0;
+        const uint64_t vd = ones * (uint8_t)(sym0 ^ sym1);
+        while (i + 8 <= n) {
+            uint64_t m = (ones * bits[i >> 3]) & 0x8040201008040201ULL;
+            m = (((m + 0x7F7F7F7F7F7F7F7FULL) & 0x8080808080808080ULL) >> 7) * 0xFFU;
+            zxc_store_le64(out + i, v0 ^ (vd & m));
+            i += 8;
+        }
+    }
 #endif
     while (i < n) {
         const int bit = (bits[i >> 3] >> (i & 7)) & 1;
@@ -2137,8 +2350,7 @@ static ZXC_ALWAYS_INLINE void zxc_pivco_emit_leaf_pair(uint8_t* RESTRICT out, co
  */
 static ZXC_ALWAYS_INLINE size_t zxc_pivco_whole_steps(const uint32_t count, const uint8_t flat_d,
                                                       const size_t avail) {
-#if defined(ZXC_USE_NEON64) || defined(ZXC_USE_NEON32) || defined(ZXC_USE_AVX512) || \
-    defined(ZXC_USE_AVX2) || (defined(ZXC_USE_SSE2) && defined(__SSSE3__))
+#ifdef ZXC_PIVCO_VECTOR_KERNELS
     const uint32_t whole = (count + 15U) & ~15U;
     if (flat_d <= ZXC_PIVCO_UNPACK_FLAT_SIMD_MAX && zxc_pivco_run_bytes(whole, flat_d) <= avail)
         return whole;
@@ -2250,7 +2462,8 @@ static int zxc_pivco_decode_core(const uint8_t* RESTRICT payload, const size_t p
                 if (fd[i]) {
                     const int D = fd[i];
                     const int leaves = zxc_pivco_flat_leaves(t, t->node_base[d] + i, d, D);
-                    zxc_pivco_unpack_flat(buf_d + off, w, D, run, t->syms + leaves);
+                    zxc_pivco_unpack_flat(buf_d + off, w, D, run, (size_t)(pend - run),
+                                          t->syms + leaves);
                 } else if (k2 + 1 < Lc) {
                     zxc_pivco_emit_leaf_pair(buf_d + off, w, csym[k2], csym[k2 + 1], run);
                 } else {

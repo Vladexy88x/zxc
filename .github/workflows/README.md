@@ -25,7 +25,7 @@ On a `v*` tag, `tag-placement` checks that `vX.Y.0` is reachable from `main` and
 
 Builds and tests ZXC across CPU architectures, Debian's included (GNU/Hurd aside: an OS, not a CPU), in three tiers:
 - **Tier 1** (native runners, every supported image): Ubuntu 22.04/24.04/26.04 (x86_64, i386, arm64), Windows Server 2022/2025 (x86_64, i386), Windows 11 (arm64), macOS 15/26 (x86_64, arm64), macOS 27 (arm64, preview image) and riscv64 on a RISE runner (non-blocking, built with `-mtune=generic-ooo` for the fast misaligned path).
-- **Tier 2** (Debian release architectures, cross-compiled in `debian:trixie`, tested under QEMU): armhf (with LTO), ppc64le, s390x, riscv64, loong64; plus x86_64 under Intel SDE, one job per SIMD dispatch tier (SSE2, AVX2, AVX-512).
+- **Tier 2** (Debian release architectures, cross-compiled in `debian:trixie`, tested under QEMU): armhf (with LTO), ppc64le, s390x, riscv64, loong64 (LSX baseline and scalar `-march=loongarch64`); plus x86_64 under Intel SDE, one job per SIMD dispatch tier (SSE2, AVX2, AVX-512).
 - **Tier 3** (Debian ports and retired architectures, same setup): armv6, mipsel, powerpc, ppc64, sparc64, alpha, hppa, m68k, sh4; plus x86_64 APX under Intel SDE (Diamond Rapids model, the whole build compiled with `-mapxf`).
 
 Tier 1 and Tier 2 are required checks on `main`; Tier 3 is not.
@@ -117,6 +117,11 @@ Automatically checks for and updates third-party dependencies (like `rapidhash.h
 **Triggers:** Push to `bump/**` or `release/**` branches, manual dispatch
 
 Regenerates [`CHANGELOG`](../../CHANGELOG) with [`git-cliff`](https://git-cliff.org/), grouping all commits under their respective tags. On a `bump/vX.Y.Z` branch, cut from `main` or from `release/X.Y`, the version tag is taken from the branch name (the `v` is optional). A maintenance branch `release/X.Y` names no patch number, so its newest section is `Unreleased`, as on a manual dispatch. Only tags reachable from the branch count: a `v1.0.1` section holds the fixes cherry-picked onto `release/1.0`, and the CHANGELOG on `main` lists no patch release. The generated file is uploaded as a workflow artifact, it is **not** committed back to the repo. Configuration lives in [`cliff.toml`](../../cliff.toml).
+
+### rfc-draft.yml - Build RFC Draft
+**Triggers:** Push to main (docs/FORMAT.md changes), pull requests, manual dispatch
+
+[`docs/FORMAT.md`](../../docs/FORMAT.md) is written to read on GitHub; a `perl` step turns it back into kramdown-rfc source (it unwraps `<!--rfc ... -->`, drops lines ending in `<!--gh-->`, and turns `[text](#anchor)` and `[\[REF\]](url)` into `{{anchor}}` and `{{REF}}`). The workflow renders that source into IETF-publishable `.xml`, `.txt`, `.html`, and `.pdf` outputs using [`kramdown-rfc`](https://github.com/cabo/kramdown-rfc) and [`xml2rfc`](https://github.com/ietf-tools/xml2rfc). Artifacts are uploaded as `draft-lebonnois-zxc-format-00.*` for 30 days. The canonical `.txt` is what gets submitted to the IETF Datatracker.
 
 ## Language Bindings
 

@@ -71,7 +71,8 @@ extern "C" {
 
 /**
  * @name SIMD Intrinsics & Compiler Macros
- * @brief Auto-detected SIMD feature macros for x86 (SSE/AVX) and ARM (NEON).
+ * @brief Auto-detected SIMD feature macros for x86 (SSE/AVX), ARM (NEON) and
+ *        LoongArch (LSX).
  *
  * Depending on the target architecture and compiler flags the following macros
  * may be defined:
@@ -80,6 +81,7 @@ extern "C" {
  * - @c ZXC_USE_SSE2   - SSE2 (x86-64 baseline) available.
  * - @c ZXC_USE_NEON64 - AArch64 NEON available.
  * - @c ZXC_USE_NEON32 - ARMv7 NEON available.
+ * - @c ZXC_USE_LSX    - LoongArch LSX (128-bit) available.
  *
  * Note: @c -mavx2 / @c -mavx512f imply @c __SSE2__, so @c ZXC_USE_SSE2 is
  * also defined in the AVX variants. The hand-written SIMD code paths therefore
@@ -91,6 +93,9 @@ extern "C" {
  * operations that would otherwise require SSE4.1 (@c _mm_max_epu32,
  * @c _mm_blendv_epi8, @c _mm_packus_epi32) or SSSE3 (@c _mm_shuffle_epi8) are
  * emulated with pure SSE2 instruction sequences or fall back to scalar code.
+ *
+ * LoongArch: LSX is keyed on @c __loongarch_sx (the @c la64v1.0 baseline;
+ * @c -march=loongarch64 lacks it), so @c _default carries it.
  *
  * Define @c ZXC_DISABLE_SIMD to gate all hand-written SIMD paths (intrinsics,
  * inline assembly), as wasm, the kernel module and scalar fuzzers do.
@@ -126,6 +131,11 @@ extern "C" {
 #ifndef ZXC_USE_NEON32
 #define ZXC_USE_NEON32
 #endif
+#endif
+#elif defined(__loongarch_sx)
+#include <lsxintrin.h>
+#ifndef ZXC_USE_LSX
+#define ZXC_USE_LSX
 #endif
 #endif
 #endif    /* ZXC_DISABLE_SIMD */
@@ -342,7 +352,7 @@ static inline int zxc_magic_prefix_ok(const uint8_t* p, const size_t n) {
     return 1;
 }
 /** @brief Current on-disk file format version. A decoder for version N reads 9 to N
- *  (FORMAT.md Sec 10.3); others get ZXC_ERROR_BAD_VERSION. */
+ *  (FORMAT.md, Compatibility Rules); others get ZXC_ERROR_BAD_VERSION. */
 #define ZXC_FILE_FORMAT_VERSION 9
 
 /** @brief Safety padding appended to buffers to tolerate overruns. */
@@ -418,7 +428,7 @@ static_assert(((ZXC_FILE_FLAG_HAS_CHECKSUM | ZXC_FILE_FLAG_HAS_DICTIONARY |
 /** @brief Current dictionary file format version. A 128-byte packed Huffman
  *         code-lengths table (shared literal table) always follows the
  *         dictionary content. Version 2 re-signs the header with the
- *         multiplicative hash of FORMAT.md section 7.1, so version 1 fails on
+ *         multiplicative hash of FORMAT.md, Header Checksums, so version 1 fails on
  *         the version byte instead of on an unmatchable checksum. */
 #define ZXC_DICT_VERSION 2
 /** @brief K-gram length scanned by the dictionary trainer. Aligned on the LZ
@@ -841,7 +851,7 @@ static_assert(ZXC_OPT_LONG_MATCH_SKIP <=
 
 /** @name Hash multipliers
  *  @brief Odd constants that mix bits in the LZ match hash, the header checksums
- *  (Sec 7.1) and the archive digest (Sec 7.3). The header-hash and digest values
+ *  (FORMAT.md, Header Checksums) and the archive digest. The header-hash and digest values
  *  are fixed by the on-disk format; changing them is a version bump.
  *  @{ */
 /** @brief Golden-ratio prime: header hashes, digest spread, long LZ hashes. */
@@ -858,7 +868,7 @@ static_assert(ZXC_OPT_LONG_MATCH_SKIP <=
  *  @brief Length-limited canonical Huffman codec for SPL literal sections
  *         (level >= 6) and level-7 token sections, in the PivCo layout.
  *
- *  On-disk section payload layout (FORMAT.md section 5.2.1):
+ *  On-disk section payload layout (FORMAT.md, Huffman Literal Section):
  *  - @c ZXC_HUF_TABLE_SIZE bytes: @c ZXC_HUF_NUM_SYMBOLS code lengths
  *    packed two per byte (4 bits each). The same packed table is used as the
  *    per-block lengths header (enc_lit=2) and as the shared table carried by
@@ -1366,7 +1376,7 @@ typedef enum {
  * - `ZXC_SECTION_ENCODING_RAW`: Data is stored uncompressed.
  * - `ZXC_SECTION_ENCODING_RLE`: Run-Length Encoding.
  * - `ZXC_SECTION_ENCODING_HUFFMAN`: canonical Huffman in the PivCo layout
- *   (level-ordered branch runs, max 11-bit codes -- FORMAT.md section 5.2.1).
+ *   (level-ordered branch runs, max 11-bit codes -- FORMAT.md, Huffman Literal Section).
  *   Valid for the literal stream (`enc_lit`, level >= 6) and the token
  *   stream (`enc_tok`, level 7) of SPL blocks.
  * - `ZXC_SECTION_ENCODING_HUFFMAN_DICT`: same payload as HUFFMAN but the
@@ -1595,7 +1605,7 @@ static ZXC_ALWAYS_INLINE uint8_t zxc_hash8(const uint8_t* p) {
 }
 
 /**
- * @brief Block header integrity (FORMAT.md Sec 4.1, 7.1): checksum byte matches,
+ * @brief Block header integrity (FORMAT.md, Header Checksums): checksum byte matches,
  *        Block Flags and Reserved are 0.
  *
  * @param[in] p The 8 header bytes, checksum included.
@@ -1637,10 +1647,17 @@ static ZXC_ALWAYS_INLINE void zxc_file_header_sign(uint8_t* h) {
     zxc_store_le16(h + 14, zxc_hash16(h));
 }
 
+#if defined(ZXC_USE_LSX)
+/** @brief Byte movemask: bit i is the sign bit of byte i of @p v. */
+static ZXC_ALWAYS_INLINE uint32_t zxc_lsx_movemask_b(const __m128i v) {
+    return (uint32_t)__lsx_vpickve2gr_hu(__lsx_vmskltz_b(v), 0);
+}
+#endif
+
 /**
  * @brief Copies exactly 16 bytes as one vector move where the ISA has one.
  *
- * SSE2 on x86, NEON on ARM, memcpy elsewhere. Fixed width: the caller must
+ * SSE2 on x86, NEON on ARM, LSX on LoongArch, memcpy elsewhere. Fixed width: the caller must
  * have 16 readable and 16 writable bytes.
  *
  * @param[out] dst Pointer to the destination memory block.
@@ -1652,6 +1669,9 @@ static ZXC_ALWAYS_INLINE void zxc_copy16(void* dst, const void* src) {
     _mm_storeu_si128((__m128i*)dst, _mm_loadu_si128((const __m128i*)src));
 #elif defined(ZXC_USE_NEON64) || defined(ZXC_USE_NEON32)
     vst1q_u8((uint8_t*)dst, vld1q_u8((const uint8_t*)src));
+#elif defined(ZXC_USE_LSX)
+    // GCC 14 lowers the memcpy to GPR moves.
+    __lsx_vst(__lsx_vld(src, 0), dst, 0);
 #else
     ZXC_MEMCPY(dst, src, 16);
 #endif
@@ -1660,8 +1680,9 @@ static ZXC_ALWAYS_INLINE void zxc_copy16(void* dst, const void* src) {
 /**
  * @brief Copies 32 bytes from source to destination using SIMD when available.
  *
- * Uses AVX2/AVX-512, two SSE2/NEON halves, two 16-byte halves on fast-misaligned
- * RISC-V without V, otherwise one 32-byte memcpy.
+ * Uses AVX2/AVX-512, two SSE2/NEON/LSX halves, two 16-byte halves on
+ * fast-misaligned RISC-V without V, otherwise four 8-byte words. Every load
+ * precedes every store, so @p dst may overlap @p src.
  *
  * @param[out] dst Pointer to the destination memory block.
  * @param[in] src Pointer to the source memory block.
@@ -1680,6 +1701,11 @@ static ZXC_ALWAYS_INLINE void zxc_copy32(void* dst, const void* src) {
     const uint8x16_t b = vld1q_u8((const uint8_t*)src + 16);
     vst1q_u8((uint8_t*)dst, a);
     vst1q_u8((uint8_t*)dst + 16, b);
+#elif defined(ZXC_USE_LSX)
+    const __m128i a = __lsx_vld(src, 0);
+    const __m128i b = __lsx_vld(src, 16);
+    __lsx_vst(a, dst, 0);
+    __lsx_vst(b, dst, 16);
 #elif defined(__riscv_misaligned_fast) && !defined(__riscv_vector)
     uint8_t a[16], b[16];
     ZXC_MEMCPY(a, src, 16);
@@ -1687,7 +1713,17 @@ static ZXC_ALWAYS_INLINE void zxc_copy32(void* dst, const void* src) {
     ZXC_MEMCPY(dst, a, 16);
     ZXC_MEMCPY((uint8_t*)dst + 16, b, 16);
 #else
-    ZXC_MEMCPY(dst, src, 32);
+    const uint8_t* s = (const uint8_t*)src;
+    uint8_t* d = (uint8_t*)dst;
+    uint64_t w0, w1, w2, w3;
+    ZXC_MEMCPY(&w0, s, 8);
+    ZXC_MEMCPY(&w1, s + 8, 8);
+    ZXC_MEMCPY(&w2, s + 16, 8);
+    ZXC_MEMCPY(&w3, s + 24, 8);
+    ZXC_MEMCPY(d, &w0, 8);
+    ZXC_MEMCPY(d + 8, &w1, 8);
+    ZXC_MEMCPY(d + 16, &w2, 8);
+    ZXC_MEMCPY(d + 24, &w3, 8);
 #endif
 }
 
@@ -2461,7 +2497,7 @@ static inline int zxc_short_input_verdict(const uint8_t* p, const size_t n) {
 
 // ---------------------------------------------------------------------------
 // Container scan: frames back to back, measured without decoding (FORMAT.md,
-// Sec 2.1).
+// Concatenated Frames).
 // ---------------------------------------------------------------------------
 
 /**
@@ -2574,7 +2610,8 @@ int zxc_read_block_header(const uint8_t* RESTRICT src, const size_t src_size,
 
 /**
  * @name File footer
- * @brief `[digest(8), with checksums] | original_size | compressed_size | L` (FORMAT.md Sec 8).
+ * @brief `[digest(8), with checksums] | original_size | compressed_size | L`
+ *        (FORMAT.md, File Footer).
  *
  * Sizes on the fewest little-endian bytes (1 to 8); L = (nd - 1) | (nf - 1) << 4
  * gives their lengths, so the footer parses back from the end without the
